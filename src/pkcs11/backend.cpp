@@ -40,7 +40,7 @@ struct Module {
     if (!get) throw std::runtime_error("C_GetFunctionList missing");
     check(get(&f), "C_GetFunctionList");
     if (!f || !f->C_Initialize || !f->C_Finalize || !f->C_GetSlotList || !f->C_GetTokenInfo ||
-        !f->C_OpenSession || !f->C_CloseSession || !f->C_Login || !f->C_FindObjectsInit ||
+        !f->C_GetSessionInfo || !f->C_OpenSession || !f->C_CloseSession || !f->C_Login || !f->C_FindObjectsInit ||
         !f->C_FindObjects || !f->C_FindObjectsFinal || !f->C_GetAttributeValue ||
         !f->C_GetMechanismInfo || !f->C_SignInit || !f->C_Sign)
       throw std::runtime_error("incomplete PKCS#11 function list");
@@ -53,8 +53,8 @@ struct Module {
 namespace {
 // Retain modules until process exit: repeated provider opens cannot race C_Finalize.
 std::shared_ptr<Module> acquire(const std::string& path) {
-  if (!std::filesystem::path(path).is_absolute()) throw std::invalid_argument("module path must be absolute");
-  const auto canonical = std::filesystem::canonical(path).string();
+  if (!std::filesystem::u8path(path).is_absolute()) throw std::invalid_argument("module path must be absolute");
+  const auto canonical = std::filesystem::canonical(std::filesystem::u8path(path)).u8string();
   static std::mutex mutex;
   static std::map<std::string, std::shared_ptr<Module>> modules;
   std::lock_guard<std::mutex> lock(mutex);
@@ -153,7 +153,12 @@ std::vector<Key> Backend::keys() {
   std::vector<Key> out;
   for (auto object : find(CKO_PUBLIC_KEY, nullptr)) {
     const auto type = scalar<CK_KEY_TYPE>(attribute(object, CKA_KEY_TYPE));
-    if (type == CKK_RSA || type == CKK_EC) out.push_back(describe(object));
+    if (type != CKK_RSA && type != CKK_EC) continue;
+    CK_MECHANISM_INFO info{};
+    auto rv = module_->f->C_GetMechanismInfo(slot_, type == CKK_RSA ? CKM_RSA_PKCS : CKM_ECDSA, &info);
+    if (type == CKK_RSA && (rv != CKR_OK || !(info.flags & CKF_SIGN)))
+      rv = module_->f->C_GetMechanismInfo(slot_, CKM_RSA_PKCS_PSS, &info);
+    if (rv == CKR_OK && (info.flags & CKF_SIGN)) out.push_back(describe(object));
   }
   return out;
 }
@@ -194,6 +199,11 @@ Bytes Backend::sign(const Key& key, std::string_view digest, std::string_view pa
   check(module_->f->C_GetMechanismInfo(slot_, mechanism.mechanism, &info), "C_GetMechanismInfo");
   if (!(info.flags & CKF_SIGN)) throw Error(CKR_MECHANISM_INVALID, "mechanism cannot sign");
   const auto objects = find(CKO_PRIVATE_KEY, &key.id);
+  if (objects.empty()) {
+    CK_SESSION_INFO state{}; check(module_->f->C_GetSessionInfo(session_, &state), "C_GetSessionInfo");
+    if (state.state == CKS_RO_PUBLIC_SESSION || state.state == CKS_RW_PUBLIC_SESSION)
+      throw Error(CKR_USER_NOT_LOGGED_IN, "private key requires login");
+  }
   if (objects.size() != 1) throw Error(CKR_KEY_HANDLE_INVALID, "private key id missing or ambiguous");
   if (scalar<CK_KEY_TYPE>(attribute(objects[0], CKA_KEY_TYPE)) != key.type ||
       scalar<CK_BBOOL>(attribute(objects[0], CKA_SIGN)) != CK_TRUE)

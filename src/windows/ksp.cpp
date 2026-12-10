@@ -285,10 +285,7 @@ SECURITY_STATUS WINAPI sign_hash(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, void
     try { bytes = k.provider->backend->sign(k.value, options.digest, options.padding, options.salt, Bytes(hash, hash + size)); }
     catch (const pkcs11::Error& e) {
       // Private objects may be hidden until login; retry once after an explicit PIN prompt.
-      if ((e.value != CKR_USER_NOT_LOGGED_IN && e.value != CKR_KEY_HANDLE_INVALID) || (f & NCRYPT_SILENT_FLAG)) {
-        if (e.value == CKR_KEY_HANDLE_INVALID) return NTE_SILENT_CONTEXT;
-        throw;
-      }
+      if (e.value != CKR_USER_NOT_LOGGED_IN || (f & NCRYPT_SILENT_FLAG)) throw;
       prompt_login(*k.provider);
       bytes = k.provider->backend->sign(k.value, options.digest, options.padding, options.salt, Bytes(hash, hash + size));
     }

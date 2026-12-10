@@ -3,11 +3,12 @@
 #include <bcrypt.h>
 #include <ncrypt.h>
 #include <string>
+#include <string_view>
 #include <stdexcept>
 namespace bridge {
 inline constexpr wchar_t provider_name[] = L"PKCS11 CNG Bridge";
 inline constexpr wchar_t registry_path[] = L"SOFTWARE\\PKCS11-CNG-Bridge";
-inline std::string utf8(const std::wstring& text) {
+inline std::string utf8(std::wstring_view text) {
   if (text.empty()) return {};
   const int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
   if (!n) throw std::invalid_argument("invalid UTF-16");

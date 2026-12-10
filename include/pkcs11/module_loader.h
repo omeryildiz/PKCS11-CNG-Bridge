@@ -11,7 +11,7 @@ class ModuleLoader {
   ModuleLoader& operator=(const ModuleLoader&) = delete;
   ~ModuleLoader();
 
-  bool open(const std::string& absolute_path, std::string& error) noexcept;
+  bool open(const std::string& absolute_path, std::string& error);
   void close() noexcept;
   void* symbol(const char* name) const noexcept;
   bool is_open() const noexcept { return handle_ != nullptr; }

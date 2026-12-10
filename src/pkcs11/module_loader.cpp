@@ -12,7 +12,7 @@ namespace pkcs11 {
 
 ModuleLoader::~ModuleLoader() { close(); }
 
-bool ModuleLoader::open(const std::string& absolute_path, std::string& error) noexcept {
+bool ModuleLoader::open(const std::string& absolute_path, std::string& error) {
   close();
   error.clear();
   try {

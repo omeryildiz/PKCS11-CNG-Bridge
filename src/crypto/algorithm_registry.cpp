@@ -1,6 +1,8 @@
 #include "crypto/algorithm_registry.h"
 
 #include <algorithm>
+#include <cstring>
+#include "pkcs11/cryptoki.h"
 
 namespace crypto {
 
@@ -51,14 +53,24 @@ class RsaHandler final : public AlgorithmHandler {
     return result;
   }
   bool accepts(const KeyDescription& key, const SignRequest& request) const noexcept override {
-    return key.type == KeyType::Rsa && key.can_sign && key.bits >= 2048 &&
+    return request.algorithm == "RSA" && key.type == KeyType::Rsa && key.can_sign && key.bits >= 2048 && key.bits <= 16384 &&
       (request.padding == "PKCS1" || request.padding == "PSS") &&
       (request.digest == "SHA256" || request.digest == "SHA384" || request.digest == "SHA512");
   }
-  bool make_sign_mechanism(const KeyDescription& key, const SignRequest& request, Mechanism& out) const noexcept override {
-    if (!accepts(key, request) || (request.padding == "PSS" && request.salt_length == 0)) return false;
-    out.type = request.padding == "PSS" ? 0x0000000D : 0x00000001; // CKM_RSA_PKCS_PSS / CKM_RSA_PKCS
-    return true;
+  bool make_sign_mechanism(const KeyDescription& key, const SignRequest& request, Mechanism& out) const override {
+    if (!accepts(key, request)) return false;
+    Mechanism result;
+    result.type = request.padding == "PSS" ? CKM_RSA_PKCS_PSS : CKM_RSA_PKCS;
+    if (request.padding == "PSS") {
+      const unsigned digest_size = request.digest == "SHA256" ? 32 : request.digest == "SHA384" ? 48 : 64;
+      if (request.salt_length > (key.bits - 1 + 7) / 8 - digest_size - 2) return false;
+      CK_RSA_PKCS_PSS_PARAMS params{};
+      params.hashAlg = request.digest == "SHA256" ? CKM_SHA256 : request.digest == "SHA384" ? CKM_SHA384 : CKM_SHA512;
+      params.mgf = request.digest == "SHA256" ? CKG_MGF1_SHA256 : request.digest == "SHA384" ? CKG_MGF1_SHA384 : CKG_MGF1_SHA512;
+      params.sLen = request.salt_length;
+      result.parameters.resize(sizeof params); std::memcpy(result.parameters.data(), &params, sizeof params);
+    }
+    out = std::move(result); return true;
   }
 };
 
@@ -74,13 +86,13 @@ class EcdsaHandler final : public AlgorithmHandler {
     return result;
   }
   bool accepts(const KeyDescription& key, const SignRequest& request) const noexcept override {
-    return key.type == KeyType::Ecdsa && key.can_sign &&
+    return request.algorithm == "ECDSA" && key.type == KeyType::Ecdsa && key.can_sign &&
       (key.parameter_set == "P-256" || key.parameter_set == "P-384" || key.parameter_set == "P-521") &&
       request.padding.empty() && (request.digest == "SHA256" || request.digest == "SHA384" || request.digest == "SHA512");
   }
-  bool make_sign_mechanism(const KeyDescription& key, const SignRequest& request, Mechanism& out) const noexcept override {
+  bool make_sign_mechanism(const KeyDescription& key, const SignRequest& request, Mechanism& out) const override {
     if (!accepts(key, request)) return false;
-    out.type = 0x00001041; // CKM_ECDSA
+    out = {}; out.type = CKM_ECDSA;
     return true;
   }
 };

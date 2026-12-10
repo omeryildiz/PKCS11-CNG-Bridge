@@ -50,7 +50,7 @@ class AlgorithmHandler {
   virtual KeyType key_type() const noexcept = 0;
   virtual Capabilities capabilities() const noexcept = 0;
   virtual bool accepts(const KeyDescription&, const SignRequest&) const noexcept = 0;
-  virtual bool make_sign_mechanism(const KeyDescription&, const SignRequest&, Mechanism&) const noexcept = 0;
+  virtual bool make_sign_mechanism(const KeyDescription&, const SignRequest&, Mechanism&) const = 0;
 };
 
 class AlgorithmRegistry {

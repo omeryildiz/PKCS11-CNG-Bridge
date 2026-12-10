@@ -54,13 +54,16 @@ endif()
 option(PKCS11_CNG_SOFTHSM_TESTS "Run isolated SoftHSM integration tests" OFF)
 if(PKCS11_CNG_BUILD_TESTS AND PKCS11_CNG_SOFTHSM_TESTS)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  find_package(Threads REQUIRED)
+  add_executable(session_tests tests/integration/session_tests.cpp)
+  target_link_libraries(session_tests PRIVATE pkcs11_bridge Threads::Threads)
   find_program(SOFTHSM_UTIL softhsm2-util REQUIRED)
   find_program(PKCS11_TOOL pkcs11-tool REQUIRED)
   find_program(OPENSSL_TOOL openssl REQUIRED)
   find_library(SOFTHSM_MODULE NAMES softhsm2 PATH_SUFFIXES softhsm REQUIRED)
   add_test(NAME softhsm_signing COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/softhsm.py"
-    $<TARGET_FILE:bridge-cli> "${SOFTHSM_MODULE}" "${SOFTHSM_UTIL}" "${PKCS11_TOOL}" "${OPENSSL_TOOL}")
+    $<TARGET_FILE:bridge-cli> "${SOFTHSM_MODULE}" "${SOFTHSM_UTIL}" "${PKCS11_TOOL}" "${OPENSSL_TOOL}" $<TARGET_FILE:session_tests>)
   set_tests_properties(softhsm_signing PROPERTIES TIMEOUT 180)
 endif()
 

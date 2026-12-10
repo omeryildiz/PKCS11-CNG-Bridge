@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-cli, module, softhsm, p11, openssl = sys.argv[1:]
+cli, module, softhsm, p11, openssl, session_test = sys.argv[1:]
 with tempfile.TemporaryDirectory(prefix="bridge-test-") as directory:
     root = Path(directory)
     (root / "tokens").mkdir(mode=0o700)
@@ -31,6 +31,7 @@ with tempfile.TemporaryDirectory(prefix="bridge-test-") as directory:
                              ("03", "EC:secp384r1"), ("04", "EC:secp521r1")]:
         run(common + ["--keypairgen", "--key-type", key_type, "--id", key_id, "--label", "test-" + key_id, "--usage-sign"])
         run(common + ["--read-object", "--type", "pubkey", "--id", key_id, "--output-file", root / (key_id + ".der")])
+    print(run([session_test, module, "bridge-test"], input=pin + "\n"), end="")
     listing = run([cli, "list", module, "bridge-test"])
     assert all(key_id in listing for key_id in ("01", "02", "03", "04")), listing
     message = b"PKCS11-CNG-Bridge independent verification\n"

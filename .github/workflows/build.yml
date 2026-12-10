@@ -1,25 +1,48 @@
 name: build
-
 on:
   push:
     branches: [main]
   pull_request:
-
+  workflow_dispatch:
 permissions:
   contents: read
-
 jobs:
-  build:
-    strategy:
-      matrix:
-        os: [ubuntu-24.04, windows-2025]
-    runs-on: ${{ matrix.os }}
+  linux:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build softhsm2 libsofthsm2-dev opensc openssl
       - name: Configure
-        run: cmake --preset default
+        run: cmake --preset default -DPKCS11_CNG_SOFTHSM_TESTS=ON
       - name: Build
         run: cmake --build --preset default
       - name: Test
         run: ctest --preset default
-
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Obtain upstream headers outside repository
+        shell: pwsh
+        run: |
+          $cpdk = Join-Path $env:RUNNER_TEMP 'cpdk'
+          $p11 = Join-Path $env:RUNNER_TEMP 'pkcs11'
+          New-Item -ItemType Directory -Force $cpdk, $p11 | Out-Null
+          $sdkRevision = 'd31cac6680cadbaf39045301128048baccec92d2'
+          foreach ($name in @('ncrypt_provider.h', 'bcrypt_provider.h')) {
+            Invoke-WebRequest "https://raw.githubusercontent.com/microsoft/win32metadata/$sdkRevision/generation/WinSDK/AdditionalHeaders/cpdk/$name" -OutFile "$cpdk/$name"
+          }
+          $p11Revision = 'b5ecd251d63ec4bb6a73d9677c4099bcd03c18e6'
+          foreach ($name in @('pkcs11.h', 'pkcs11t.h', 'pkcs11f.h')) {
+            Invoke-WebRequest "https://raw.githubusercontent.com/oasis-tcs/pkcs11/$p11Revision/published/2-40-errata-1/$name" -OutFile "$p11/$name"
+          }
+          "CPDK_INCLUDE_DIR=$cpdk" >> $env:GITHUB_ENV
+          "PKCS11_INCLUDE_DIR=$p11" >> $env:GITHUB_ENV
+      - name: Configure using installed official Windows SDK
+        shell: pwsh
+        run: cmake -S . -B build -A x64 "-DCPDK_INCLUDE_DIR=$env:CPDK_INCLUDE_DIR" "-DPKCS11_INCLUDE_DIR=$env:PKCS11_INCLUDE_DIR" -DPKCS11_CNG_BUILD_KSP=ON
+      - name: Build
+        run: cmake --build build --config Debug
+      - name: Portable and KSP ABI tests (no token/registration required)
+        run: ctest --test-dir build -C Debug --output-on-failure
