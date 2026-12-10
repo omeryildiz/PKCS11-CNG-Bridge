@@ -1,27 +1,38 @@
-# Implementation plan
+# Implementation steps and verification
 
-## Scope
+Scope: bridge existing PKCS#11 RSA/ECDSA signing keys into Windows CNG. Creating,
+importing/deleting keys, decryption and agreement are outside this signing scope;
+these operations return explicit unsupported errors. Private key software
+fallback and invented Microsoft ABI definitions are forbidden.
 
-This repository is being built in small, reviewable milestones. Windows-only
-KSP ABI work is compiled only on Windows with the Microsoft CPDK headers; the
-portable backend and algorithm contract are testable on Linux.
+## Implemented steps
 
-## Checklist
+- [x] Portable C++17 build, algorithm contract and error mapping.
+- [x] External PKCS#11 headers; dynamic loading and function-list validation.
+- [x] Shared module initialization, token selection and owned session cleanup.
+- [x] PIN login without PIN persistence; object lookup by unambiguous CKA_ID.
+- [x] RSA PKCS#1 DigestInfo, typed RSA-PSS hash/MGF/salt, ECDSA r||s signing.
+- [x] Public RSA/EC metadata and token certificate reading.
+- [x] Isolated SoftHSM/OpenSSL integration, negative and concurrent session tests.
+- [x] Windows KSP using official CPDK function types, exception/handle boundaries,
+      flags, buffer contracts, key properties, enumeration and public export/verify.
+- [x] Windows PIN property and nonsilent PIN dialog; silent paths without UI.
+- [x] Windows registration/unregistration and administrator installation scripts.
+- [x] Matching-certificate validation and CurrentUser\My KSP association utility.
+- [x] Windows ABI/CNG and .NET test programs; pinned official-header Windows CI.
+- [x] Usage, configuration, limitations and Windows acceptance documentation.
 
-- [x] Repository/build foundation and CMake presets
-- [x] Typed algorithm registry and capability filtering
-- [x] PKCS#11 error mapping and dynamic module symbol loading
-- [x] Portable unit tests and CI configuration
-- [ ] Official CPDK KSP function table and registration utility (Windows)
-- [ ] PKCS#11 session/object implementation
-- [ ] RSA/ECDSA signing through a real token
-- [ ] Certificate import and application examples
-- [ ] Windows integration, SoftHSM and performance evidence
-- [ ] GitHub metadata and wiki publication
+## Evidence still required
 
-## Verification policy
+- [ ] Run Windows MSVC/SDK/CPDK build and ABI tests (CI prepared, not run here).
+- [ ] Run Windows token/CNG tests, PIN/flags/buffer/error and lifecycle checks.
+- [ ] Validate .NET, Certificate Store, certutil and SignTool on Windows.
+- [ ] Validate a physical vendor HSM/token; record model, module and mechanisms.
+- [ ] Record performance and vendor shutdown/token removal behavior if required
+      for deployment; automatic reconnect and notifications are not implemented.
 
-Linux verification covers portable code only. Windows build, provider
-registration, CNG interoperability, SoftHSM integration and SignTool tests
-must run on a Windows runner before calling the provider production-ready.
-
+Linux verification: three CTest entries pass with SoftHSM enabled, including
+15 independently verified signature combinations and shared-session tests.
+Windows-only results are tracked separately in docs/windows-testing.md.
+Generated artifacts, test tokens/PINs, vendor binaries and development task files
+must not be committed. No publication/push or release is performed by local commits.

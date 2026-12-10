@@ -1,52 +1,77 @@
 # PKCS11-CNG-Bridge
 
-[Türkçe sürüm](README.tr.md)
+[Türkçe](README.tr.md) · [Usage guide (Turkish)](docs/usage.tr.md)
 
-Vendor-independent Windows CNG Key Storage Provider bridge for PKCS#11 HSMs,
-smart cards and tokens.
+A Windows CNG KSP for signing with existing PKCS#11 RSA/ECDSA keys. Private-key
+operations stay in the configured PKCS#11 backend. There is no software
+private-key fallback and PINs are not persisted.
 
-> Status: early development. The portable registry, error mapping, secure
-> module-path validation and Linux unit checks are implemented. The official
-> Microsoft CPDK KSP ABI, Windows registration, token sessions, signing,
-> certificate integration and Windows interoperability are not yet verified.
+**Status:** the Linux backend passes isolated SoftHSM/OpenSSL integration tests.
+Windows KSP, registration, certificate association and acceptance tools are
+implemented but have NOT been compiled or executed in this Linux environment.
+Windows CI and runtime acceptance must pass before claiming interoperability.
 
-## Architecture
+## Build/test on Linux
 
-```text
-Windows application -> NCrypt -> PKCS11KSP.dll -> typed algorithm registry
-                                      -> PKCS#11 module -> token/HSM
-```
-
-The vendor module is trusted native code loaded in-process. Private key
-operations must remain in the token; this project has no software fallback and
-never persists PINs.
-
-## Build and test (portable checks)
-
-Requirements: CMake 3.23+, Ninja and a C++17 compiler.
+Requires CMake 3.25+, Ninja, C++17 and external PKCS#11 headers.
+On Ubuntu/Debian, install `build-essential cmake ninja-build libsofthsm2-dev
+softhsm2 opensc openssl python3`, then:
 
 ```sh
-cmake --preset default
+cmake --preset default -DPKCS11_CNG_SOFTHSM_TESTS=ON
 cmake --build --preset default
 ctest --preset default
 ```
 
-Windows KSP builds additionally require the Windows SDK and authorized CPDK
-headers. The provider ABI will use those official definitions; restricted CPDK
-headers are not included in this repository.
+The optional integration test uses a temporary token directory and random,
+disposable PINs. It independently verifies 15 RSA PKCS#1/PSS and ECDSA signatures
+with OpenSSL, plus failure cases and concurrent session lifetime. It does not
+modify existing tokens. Without SoftHSM, omit the option to run unit tests only.
+Set `PKCS11_INCLUDE_DIR` if headers are not in the default search paths.
 
-## Current support matrix
+## Use an existing token
 
-| Area | Status |
+```sh
+./build/bridge-cli list /absolute/path/vendor-pkcs11.so 'Token Label'
+openssl dgst -sha256 -binary document.txt > digest.bin
+./build/bridge-cli sign /absolute/path/vendor-pkcs11.so 'Token Label' 01 SHA256 PKCS1 0 digest.bin signature.bin
+```
+
+The key name is the hex CKA_ID, not its label. The CLI prompts for a PIN with
+terminal echo disabled. Public/private objects must share a unique nonempty ID;
+public objects must be visible before login. For RSA-PSS use `PSS 32` with
+SHA-256; for ECDSA use `ECDSA 0`. ECDSA output is fixed-width `r || s`, not DER.
+
+## Windows x64
+
+Use MSVC and official Windows SDK/CPDK headers supplied by the environment.
+Do not substitute locally invented KSP ABI declarations. CI obtains CPDK headers
+from a pinned Microsoft win32metadata revision and PKCS#11 headers from OASIS;
+no SDK/vendor files are committed.
+
+```powershell
+# In an x64 Native Tools environment; CPDK directory contains both provider headers.
+.\scripts\build.ps1 -CpdkIncludeDirectory 'C:\SDK\CPDK\Include' -Pkcs11IncludeDirectory 'C:\SDK\pkcs11'
+# In elevated 64-bit PowerShell:
+.\scripts\install.ps1 -ModulePath 'C:\Vendor\pkcs11.dll' -TokenLabel 'Token Label'
+# As a normal user:
+.\build\bridge-cng-test.exe 01
+```
+
+The provider is `PKCS11 CNG Bridge`. Key names are hex CKA_ID values.
+Configuration is administrator-owned HKLM registry data, with no PIN stored.
+`NCRYPT_PIN_PROPERTY` performs immediate token login; nonsilent signing can
+prompt interactively. Silent callers must arrange login first.
+
+| Capability | Implementation / evidence |
 |---|---|
-| Typed RSA/ECDSA algorithm registry | Implemented and unit-tested |
-| PKCS#11 error mapping | Implemented and unit-tested |
-| Secure absolute-path module loading | Implemented; Windows runtime untested here |
-| CNG KSP DLL and registration | Planned; Windows-only |
-| RSA PKCS#1/PSS token signing | Planned; requires Windows/PKCS#11 integration |
-| ECDSA token signing | Planned; requires Windows/PKCS#11 integration |
-| Certificate store and SignTool | Planned; Windows-only |
+| RSA PKCS#1 v1.5, PSS; ECDSA P-256/P-384/P-521 | Backend implemented; Linux SoftHSM tested |
+| SHA-256/384/512 digest signing | Implemented; independent OpenSSL verification |
+| CNG provider, key enumeration, signing, public export/verification | Implemented; Windows build/runtime pending |
+| Registration and certificate association | Tools implemented; Windows verification pending |
+| Key generation/import/delete, decryption, agreement, private export | Explicitly unsupported |
+| Always-authenticate keys, PIN pads, hotplug recovery | Unsupported |
 
-See [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md), [docs/architecture.md](docs/architecture.md)
-and [docs/compatibility.md](docs/compatibility.md) for verification boundaries.
-
+See [implementation steps](IMPLEMENTATION_PLAN.md), [architecture](docs/architecture.md),
+[configuration](docs/configuration.md), [Windows acceptance](docs/windows-testing.md)
+and [compatibility evidence](docs/compatibility.md).

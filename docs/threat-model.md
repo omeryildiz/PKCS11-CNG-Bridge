@@ -1,9 +1,29 @@
 # Threat model
 
-The bridge loads a vendor PKCS#11 DLL in the same process as the Windows KSP.
-That DLL is therefore trusted native code and can affect availability or
-process memory. The design goals are no private-key extraction, no plaintext
-PIN persistence, no software private-key fallback, strict path validation and
-sanitized diagnostics. Windows isolation, authentication state management and
-token removal recovery remain unverified implementation work.
+The vendor PKCS#11 module is trusted native code loaded into the caller process.
+It can crash, block, read memory or misrepresent capabilities. The bridge does
+not sandbox it. Administrators control the Windows provider registry settings
+and must protect the vendor DLL and its dependencies against replacement.
 
+Private-key operations execute exclusively through PKCS#11. Only public-key
+metadata and certificates leave the backend. BCrypt is used for public signature
+verification, never as a private-key fallback. Unsupported algorithms and private
+exports are rejected. Signer applications remain responsible for what they sign.
+
+PINs are not persisted or cached by the bridge. Temporary Windows conversion/UI
+buffers and CLI PIN storage are wiped after use; caller-owned property buffers
+remain the caller's responsibility. C++/OS memory behavior is not a guarantee
+against process-memory access by privileged code. PKCS#11 login is token-wide
+within a process; this is not per-handle isolation. Bridge sessions never issue
+C_Logout that would disrupt other callers. Wrong PINs are not automatically retried.
+
+Module calls and KSP handle access are serialized. Buffers, attributes, handle
+ownership and signature parameters are checked; C++ exceptions do not cross the
+KSP boundary. A stalled vendor call can still block the process. Loaded modules
+remain cached until process exit; external users of the same module must coordinate
+C_Finalize. No automatic token reconnect, PIN-pad or context-specific login is
+implemented.
+
+Windows registration, runtime isolation, UI behavior, shutdown and consumer
+interoperability require the Windows acceptance checks. Linux SoftHSM evidence
+alone does not establish production security or physical-HSM compatibility.

@@ -53,7 +53,7 @@ struct Module {
 namespace {
 // Retain modules until process exit: repeated provider opens cannot race C_Finalize.
 std::shared_ptr<Module> acquire(const std::string& path) {
-  if (!std::filesystem::u8path(path).is_absolute()) throw std::invalid_argument("module path must be absolute");
+  if (path.find('\0') != std::string::npos || !std::filesystem::u8path(path).is_absolute()) throw std::invalid_argument("module path must be absolute");
   const auto canonical = std::filesystem::canonical(std::filesystem::u8path(path)).u8string();
   static std::mutex mutex;
   static std::map<std::string, std::shared_ptr<Module>> modules;

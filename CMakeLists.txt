@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.23)
+cmake_minimum_required(VERSION 3.25)
 project(PKCS11CNGBridge VERSION 0.2.0 LANGUAGES CXX)
 
 if(MSVC)

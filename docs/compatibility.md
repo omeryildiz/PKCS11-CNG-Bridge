@@ -5,6 +5,9 @@ Linux: the default configure/build and three CTest entries pass with
 P-256, P-384 and P-521 token keys and verifies 15 SHA-256/384/512 signatures
 using OpenSSL, including RSA PKCS#1 v1.5 and RSA-PSS. It also checks tampering,
 wrong PIN, invalid salt/hash sizes, missing token and missing key failures.
+Release mode was also built and tested using the same pinned OASIS v2.40
+headers selected by Windows CI (all three CTest entries passed). Shared module
+lifetime, concurrent sessions, repeated signing and zero-salt PSS are exercised.
 This is software-token integration evidence, not physical-HSM evidence.
 
 Windows x64: KSP source, registration/certificate utilities, installation scripts,

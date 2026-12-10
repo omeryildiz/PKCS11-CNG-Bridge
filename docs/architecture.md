@@ -1,15 +1,40 @@
 # Architecture
 
-The portable core separates the KSP adapter, algorithm registry and PKCS#11
-transport. The registry owns immutable, compile-time-selected handlers for RSA
-and ECDSA. Handlers validate typed requests and produce owned mechanism data;
-they do not perform token I/O.
+```text
+Windows app -> NCrypt -> PKCS11KSP.dll -> PKCS#11 Backend -> vendor module -> token
+Linux CLI ----------------------------^
+```
 
-The future Windows adapter must use official `ncrypt.h`/CPDK definitions and
-translate CNG buffer contracts and statuses at the ABI boundary. No C++
-exception may cross that boundary.
+The portable backend loads C_GetFunctionList, validates required entry points,
+initializes the module, selects one uniquely labeled token and opens a read-only
+serial session. A shared module cache avoids racing initialization/finalization
+between provider handles. Calls on a shared module are serialized. A backend
+closes only its own session and never explicitly logs out another caller.
+Modules remain loaded until process exit; only initialization owned by the bridge
+is finalized. External code must not independently finalize a module while it
+is in use by the bridge.
 
-The module loader accepts only absolute paths and uses restricted search flags
-on Windows. It is intentionally small; initialization ownership, function-list
-validation and session pooling belong to the next backend milestone.
+Keys are addressed by CKA_ID. Public objects provide RSA modulus/exponent or DER
+EC parameters/point. Private handles are resolved in the signing session, with
+type and CKA_SIGN checked before C_SignInit/C_Sign. RSA PKCS#1 v1.5 signing builds
+DigestInfo for CKM_RSA_PKCS; PSS passes typed CK_RSA_PKCS_PSS_PARAMS with matching
+hash/MGF and validates the salt bound; ECDSA returns fixed-width r||s unchanged.
+No private key is read, exported or used by software in the bridge. Public
+verification in Windows uses BCrypt with the exported public key only.
 
+The portable algorithm registry remains a separately tested request/mechanism
+helper. The backend performs its own input and token capability checks at the
+I/O boundary. A registry capability is not evidence of token support.
+
+The Windows adapter includes official ncrypt.h/ncrypt_provider.h declarations.
+It fills the official function table, catches C++ exceptions at each callback
+boundary and checks handles using owned maps. Buffer allocations and enumeration
+states are tracked and released through the KSP FreeBuffer callback. Length-only
+and short-buffer signing calls do not authenticate or consume a token operation.
+Unsupported callbacks use their SDK-declared function pointer types and return
+NTE_NOT_SUPPORTED. No hand-written KSP ABI structure is included.
+
+The registry configuration holds no secrets. PIN property setters perform login
+immediately; nonsilent signing can prompt once. There is no retry loop for a
+wrong PIN. Always-authenticate keys and PIN-pad authentication are explicitly
+unsupported. See compatibility.md for implementation limits and Windows evidence.
