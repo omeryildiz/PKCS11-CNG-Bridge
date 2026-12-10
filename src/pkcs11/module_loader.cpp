@@ -14,8 +14,9 @@ ModuleLoader::~ModuleLoader() { close(); }
 
 bool ModuleLoader::open(const std::string& absolute_path, std::string& error) noexcept {
   close();
+  error.clear();
   try {
-    if (!std::filesystem::path(absolute_path).is_absolute()) {
+    if (absolute_path.find('\0') != std::string::npos || !std::filesystem::u8path(absolute_path).is_absolute()) {
       error = "PKCS#11 module path must be absolute";
       return false;
     }
@@ -25,7 +26,7 @@ bool ModuleLoader::open(const std::string& absolute_path, std::string& error) no
   }
 
 #ifdef _WIN32
-  handle_ = static_cast<void*>(LoadLibraryExA(absolute_path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
+  handle_ = static_cast<void*>(LoadLibraryExW(std::filesystem::u8path(absolute_path).c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
   if (!handle_) error = "unable to load PKCS#11 module";
 #else
   handle_ = dlopen(absolute_path.c_str(), RTLD_NOW | RTLD_LOCAL);
