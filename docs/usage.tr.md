@@ -2,7 +2,7 @@
 
 ## 1. Ön koşullar ve kapsam
 
-Bu sürüm mevcut RSA (2048–16384 bit) ve ECDSA (P-256/P-384/P-521) anahtarlarıyla
+Bu sürüm mevcut RSA (2048–4096 bit) ve ECDSA (P-256/P-384/P-521) anahtarlarıyla
 imzalama içindir. Anahtarları üreticinin aracıyla veya test ortamında SoftHSM ile
 önceden oluşturun. Bridge anahtar üretmez, ithal etmez ve özel anahtar dışa aktarmaz.
 

@@ -72,8 +72,23 @@ the SO PIN to create a trusted KEK. Run as a normal user after `install.ps1`:
 `--provision --skip-8192` omits the slow RSA-8192 key used to check the
 2048–4096 size limit. `--strict` also fails on `HENUZ YOK`. PINs are read from
 the console only, passed with `NCRYPT_PIN_PROPERTY`, and every call is silent;
-a PIN dialog during the run is a defect. The ECDSA truncation row needs a module
-that rejects digests longer than the curve; SoftHSM truncates them itself.
+a PIN dialog during the run is a defect.
+
+The ECDSA truncation row needs a module that rejects digests longer than the
+curve; SoftHSM truncates them itself. The build produces such a test module,
+`strict-ecdsa-shim.dll`, which forwards to the module named by
+`STRICT_ECDSA_SHIM_TARGET`. Reinstall with the shim as the module, run the
+matrix with the variable set, then reinstall with the real module:
+
+```powershell
+# elevated, after uninstall.ps1:
+.\scripts\install.ps1 -ModulePath C:\path\build\strict-ecdsa-shim.dll -TokenLabel 'Token Label' -BuildDirectory C:\path\build
+# normal user:
+$env:STRICT_ECDSA_SHIM_TARGET = 'C:\SoftHSM2\lib\softhsm2-x64.dll'
+.\build\bridge-mechanism-tests.exe --report mechanism-report-strict.md
+```
+
+The shim is a test tool only; never configure it for production use.
 
 ## Uninstall and lifecycle
 

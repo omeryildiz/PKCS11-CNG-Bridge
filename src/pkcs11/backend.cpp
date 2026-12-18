@@ -131,7 +131,7 @@ Key Backend::describe(CK_OBJECT_HANDLE object) {
     if (k.modulus.empty() || k.exponent.empty()) throw Error(CKR_KEY_SIZE_RANGE, "RSA public key");
     k.bits = static_cast<unsigned>(k.modulus.size() * 8);
     for (unsigned char b = k.modulus.front(); !(b & 0x80); b <<= 1) --k.bits;
-    if (k.bits < 2048 || k.bits > 16384) throw Error(CKR_KEY_SIZE_RANGE, "RSA key bits");
+    if (k.bits < 2048 || k.bits > 4096) throw Error(CKR_KEY_SIZE_RANGE, "RSA key bits");
   } else if (k.type == CKK_EC) {
     const auto params = attribute(object, CKA_EC_PARAMS);
     if (params == unhex("06082a8648ce3d030107")) { k.bits = 256; k.curve = "P-256"; }
@@ -158,7 +158,10 @@ std::vector<Key> Backend::keys() {
     auto rv = module_->f->C_GetMechanismInfo(slot_, type == CKK_RSA ? CKM_RSA_PKCS : CKM_ECDSA, &info);
     if (type == CKK_RSA && (rv != CKR_OK || !(info.flags & CKF_SIGN)))
       rv = module_->f->C_GetMechanismInfo(slot_, CKM_RSA_PKCS_PSS, &info);
-    if (rv == CKR_OK && (info.flags & CKF_SIGN)) out.push_back(describe(object));
+    if (rv != CKR_OK || !(info.flags & CKF_SIGN)) continue;
+    // One unsupported key (size, curve, missing CKA_ID) must not hide the others;
+    // key(id) still reports why that particular key cannot be used.
+    try { out.push_back(describe(object)); } catch (const Error&) {}
   }
   return out;
 }
@@ -193,8 +196,9 @@ Bytes Backend::sign(const Key& key, std::string_view digest, std::string_view pa
     if (key.bits < 2048 || salt > (key.bits - 1 + 7) / 8 - hash_size - 2)
       throw Error(CKR_MECHANISM_PARAM_INVALID, "PSS salt length");
     mechanism = {CKM_RSA_PKCS_PSS, &pss, sizeof pss};
-  } else if (key.type == CKK_EC && padding.empty()) mechanism.mechanism = CKM_ECDSA;
-  else throw Error(CKR_MECHANISM_INVALID, "padding/key type");
+  } else if (key.type == CKK_EC && padding.empty()) {
+    mechanism.mechanism = CKM_ECDSA; input = ecdsa_input(hash, key.bits);
+  } else throw Error(CKR_MECHANISM_INVALID, "padding/key type");
   CK_MECHANISM_INFO info{};
   check(module_->f->C_GetMechanismInfo(slot_, mechanism.mechanism, &info), "C_GetMechanismInfo");
   if (!(info.flags & CKF_SIGN)) throw Error(CKR_MECHANISM_INVALID, "mechanism cannot sign");
@@ -218,6 +222,13 @@ Bytes Backend::sign(const Key& key, std::string_view digest, std::string_view pa
   check(module_->f->C_Sign(session_, input.data(), length(input.size()), signature.data(), &size), "C_Sign");
   if (size != signature.size()) throw Error(CKR_SIGNATURE_LEN_RANGE, "signature length");
   return signature;
+}
+Bytes ecdsa_input(const Bytes& hash, unsigned curve_bits) {
+  const std::size_t limit = (curve_bits + 7) / 8;
+  if (hash.size() <= limit) return hash;
+  // Leftmost bytes suffice: P-256/P-384 orders are whole bytes; P-521 (66 bytes)
+  // exceeds every supported digest, so no bit shift is ever needed.
+  return Bytes(hash.begin(), hash.begin() + static_cast<std::ptrdiff_t>(limit));
 }
 std::string hex(const Bytes& bytes) {
   constexpr char digits[] = "0123456789abcdef";

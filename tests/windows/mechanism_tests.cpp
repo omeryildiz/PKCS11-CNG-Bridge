@@ -817,7 +817,11 @@ void excluded_tests() {
                                  static_cast<DWORD>(out.size()), &n, NCRYPT_SILENT_FLAG), "simetrik şifreleme");
   });
   run(group, "RSA-8192 anahtarla imza (liste 2048–4096 diyor)", [&] {
-    return refuse_sign(rsa_8192, pkcs1(BCRYPT_SHA256_ALGORITHM), 32);
+    // Refusing to open an out-of-range key is as good as refusing to sign with it.
+    need(rsa_8192); NKey k;
+    if (const auto opened = open_key(rsa_8192.name, k)) return "anahtar açılırken reddedildi: " + code(opened);
+    auto pad = pkcs1(BCRYPT_SHA256_ALGORITHM); Bytes sig;
+    return refused(sign(k.h, pad, random_bytes(32), sig), "imza");
   });
 }
 
