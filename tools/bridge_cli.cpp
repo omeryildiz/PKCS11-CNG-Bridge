@@ -52,13 +52,15 @@ void write(const char* path, const pkcs11::Bytes& bytes) {
 }
 int main(int argc, char** argv) {
   try {
-    if (argc < 4) throw std::invalid_argument("usage: bridge-cli list MODULE TOKEN | sign MODULE TOKEN ID SHA256|SHA384|SHA512 PKCS1|PSS|ECDSA SALT DIGEST_FILE SIGNATURE_FILE | certificate MODULE TOKEN ID DER_FILE");
+    if (argc < 4) throw std::invalid_argument("usage: bridge-cli list MODULE TOKEN | sign MODULE TOKEN ID|LABEL SHA256|SHA384|SHA512 PKCS1|PSS|ECDSA SALT DIGEST_FILE SIGNATURE_FILE | certificate MODULE TOKEN ID DER_FILE"
+                                              " | generate MODULE TOKEN LABEL RSA2048|RSA3072|RSA4096|P-256|P-384|P-521 SIGN|DECRYPT | delete MODULE TOKEN ID|LABEL");
     pkcs11::Backend backend(argv[2], argv[3]);
     const std::string command(argv[1]);
     if (command == "list" && argc == 4) {
       for (const auto& k : backend.keys()) std::cout << pkcs11::hex(k.id) << '\t' << (k.type == CKK_RSA ? "RSA" : "ECDSA") << '\t' << k.bits << '\t' << k.label << '\n';
     } else if (command == "sign" && argc == 10) {
-      const auto key = backend.key(pkcs11::unhex(argv[4]));
+      // Anahtar hex CKA_ID ya da benzersiz CKA_LABEL ile verilebilir.
+      const auto key = backend.open(argv[4]);
       const auto hash = read(argv[8]);
       std::size_t end = 0; const auto salt = std::stoul(argv[7], &end);
       if (end != std::string(argv[7]).size() || salt > std::numeric_limits<unsigned>::max()) throw std::invalid_argument("invalid salt length");
@@ -67,6 +69,23 @@ int main(int argc, char** argv) {
       write(argv[9], backend.sign(key, argv[5], padding, static_cast<unsigned>(salt), hash));
     } else if (command == "certificate" && argc == 6) {
       write(argv[5], backend.certificate(pkcs11::unhex(argv[4])));
+    } else if (command == "generate" && argc == 7) {
+      // Token'da yeni anahtar çifti üretir; yeni CKA_ID'yi hex olarak yazar.
+      pkcs11::KeySpec spec; spec.label = argv[4];
+      const std::string kind(argv[5]), role(argv[6]);
+      if (kind == "RSA2048" || kind == "RSA3072" || kind == "RSA4096") { spec.type = CKK_RSA; spec.bits = static_cast<unsigned>(std::stoul(kind.substr(3))); }
+      else if (kind == "P-256" || kind == "P-384" || kind == "P-521") { spec.type = CKK_EC; spec.bits = static_cast<unsigned>(std::stoul(kind.substr(2))); }
+      else throw std::invalid_argument("invalid key type");
+      if (role != "SIGN" && role != "DECRYPT") throw std::invalid_argument("invalid key role");
+      spec.sign = role == "SIGN"; spec.decrypt = !spec.sign;
+      if (backend.name_taken(spec.label)) throw std::invalid_argument("key name already in use");
+      Pin pin; read_pin(pin); backend.login(pin.text);
+      std::cout << pkcs11::hex(backend.generate(spec).id) << '\n';
+    } else if (command == "delete" && argc == 5) {
+      // Anahtarın özel ve açık nesnesini token'dan siler.
+      const auto key = backend.open(argv[4]);
+      Pin pin; read_pin(pin); backend.login(pin.text);
+      backend.destroy(key);
     } else throw std::invalid_argument("invalid command or argument count");
     return 0;
   } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

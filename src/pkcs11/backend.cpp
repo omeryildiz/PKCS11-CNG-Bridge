@@ -86,6 +86,7 @@ Backend::Backend(const std::string& path, const std::string& label) : module_(ac
 Backend::~Backend() {
   std::lock_guard<std::mutex> lock(module_->mutex);
   if (session_ != CK_INVALID_HANDLE) module_->f->C_CloseSession(session_);
+  if (rw_session_ != CK_INVALID_HANDLE) module_->f->C_CloseSession(rw_session_);
   // Login is shared by all sessions on a token; never log out another caller.
 }
 void Backend::login(std::string_view pin) {
@@ -94,10 +95,13 @@ void Backend::login(std::string_view pin) {
       reinterpret_cast<CK_UTF8CHAR_PTR>(const_cast<char*>(pin.data())), length(pin.size()));
   if (rv != CKR_USER_ALREADY_LOGGED_IN) check(rv, "C_Login");
 }
-std::vector<CK_OBJECT_HANDLE> Backend::find(CK_OBJECT_CLASS cls, const Bytes* id) {
-  CK_ATTRIBUTE attrs[] = {{CKA_CLASS, &cls, sizeof cls},
-    {CKA_ID, id ? const_cast<unsigned char*>(id->data()) : nullptr, id ? length(id->size()) : 0}};
-  check(module_->f->C_FindObjectsInit(session_, attrs, id ? 2 : 1), "C_FindObjectsInit");
+std::vector<CK_OBJECT_HANDLE> Backend::find(CK_OBJECT_CLASS cls, const Bytes* id, const std::string* label) {
+  CK_ATTRIBUTE attrs[3] = {{CKA_CLASS, &cls, sizeof cls}};
+  CK_ULONG count = 1;
+  if (id) attrs[count++] = {CKA_ID, const_cast<unsigned char*>(id->data()), length(id->size())};
+  // Etiketle arama: CKA_LABEL birebir (bayt bayt) eşleşmeli.
+  if (label) attrs[count++] = {CKA_LABEL, const_cast<char*>(label->data()), length(label->size())};
+  check(module_->f->C_FindObjectsInit(session_, attrs, count), "C_FindObjectsInit");
   std::vector<CK_OBJECT_HANDLE> out;
   try {
     CK_OBJECT_HANDLE batch[32]; CK_ULONG n = 0;
@@ -119,6 +123,15 @@ Bytes Backend::attribute(CK_OBJECT_HANDLE object, CK_ATTRIBUTE_TYPE type) {
   check(module_->f->C_GetAttributeValue(session_, object, &a, 1), "C_GetAttributeValue");
   if (a.ulValueLen > b.size()) throw Error(CKR_ATTRIBUTE_VALUE_INVALID, "attribute grew");
   b.resize(a.ulValueLen); return b;
+}
+// CK_BBOOL özniteliği okur. Modül özniteliği hiç tanımıyorsa `missing` döner.
+bool Backend::flag(CK_OBJECT_HANDLE object, CK_ATTRIBUTE_TYPE type, bool missing) {
+  CK_BBOOL value = CK_FALSE; CK_ATTRIBUTE a{type, &value, sizeof value};
+  const auto rv = module_->f->C_GetAttributeValue(session_, object, &a, 1);
+  if (rv == CKR_ATTRIBUTE_TYPE_INVALID) return missing;
+  check(rv, "C_GetAttributeValue(flag)");
+  if (a.ulValueLen != sizeof value) throw Error(CKR_ATTRIBUTE_VALUE_INVALID, "boolean attribute");
+  return value == CK_TRUE;
 }
 Key Backend::describe(CK_OBJECT_HANDLE object) {
   Key k; k.id = attribute(object, CKA_ID);
@@ -146,6 +159,11 @@ Key Backend::describe(CK_OBJECT_HANDLE object) {
       throw Error(CKR_ATTRIBUTE_VALUE_INVALID, "DER EC point");
     k.ec_point.assign(der.begin() + static_cast<std::ptrdiff_t>(prefix), der.end());
   } else throw Error(CKR_KEY_TYPE_INCONSISTENT, "key type");
+  // CKA_VERIFY tanımlı değilse imza varsayılır: eski davranış böyleydi ve
+  // asıl karar zaten özel nesnedeki CKA_SIGN ile verilir. Şifre çözme ise
+  // yalnızca açıkça CKA_ENCRYPT=TRUE olan RSA anahtarlarında kabul edilir.
+  k.can_sign = flag(object, CKA_VERIFY, true);
+  k.can_decrypt = k.type == CKK_RSA && flag(object, CKA_ENCRYPT, false);
   return k;
 }
 std::vector<Key> Backend::keys() {
@@ -172,6 +190,116 @@ Key Backend::key(const Bytes& id) {
   if (objects.size() != 1) throw Error(CKR_KEY_HANDLE_INVALID, "public key id missing or ambiguous");
   return describe(objects.front());
 }
+Key Backend::open(const std::string& name) {
+  if (name.empty() || name.find('\0') != std::string::npos) throw Error(CKR_ARGUMENTS_BAD, "key name");
+  // Ad geçerli bir hex ise önce CKA_ID olarak denenir; böylece "01" gibi
+  // mevcut adlar, aynı yazılışta bir etiket olsa bile eskisi gibi çalışır.
+  Bytes id;
+  try { id = unhex(name); } catch (const std::invalid_argument&) {}
+  std::lock_guard<std::mutex> lock(module_->mutex);
+  if (!id.empty()) {
+    const auto objects = find(CKO_PUBLIC_KEY, &id);
+    if (objects.size() > 1) throw Error(CKR_KEY_HANDLE_INVALID, "public key id ambiguous");
+    if (objects.size() == 1) return describe(objects.front());
+  }
+  const auto objects = find(CKO_PUBLIC_KEY, nullptr, &name);
+  if (objects.size() != 1) throw Error(CKR_KEY_HANDLE_INVALID, "public key name missing or ambiguous");
+  return describe(objects.front());
+}
+bool Backend::name_taken(const std::string& name) {
+  Bytes id;
+  try { id = unhex(name); } catch (const std::invalid_argument&) {}
+  std::lock_guard<std::mutex> lock(module_->mutex);
+  if (!id.empty() && !find(CKO_PUBLIC_KEY, &id).empty()) return true;
+  return !find(CKO_PUBLIC_KEY, nullptr, &name).empty();
+}
+// Modül kilidi tutulurken çağrılır. Giriş durumu token'daki tüm oturumlarda
+// ortak olduğu için yeni oturum ayrıca giriş istemez.
+CK_SESSION_HANDLE Backend::writer() {
+  if (rw_session_ == CK_INVALID_HANDLE)
+    check(module_->f->C_OpenSession(slot_, CKF_SERIAL_SESSION | CKF_RW_SESSION, nullptr, nullptr, &rw_session_), "C_OpenSession(RW)");
+  return rw_session_;
+}
+// Token'da hiçbir nesnenin kullanmadığı 16 baytlık rastgele CKA_ID (modül kilidi altında).
+Bytes Backend::new_id(CK_SESSION_HANDLE session) {
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    Bytes id(16);
+    check(module_->f->C_GenerateRandom(session, id.data(), length(id.size())), "C_GenerateRandom");
+    bool used = false;
+    for (CK_OBJECT_CLASS cls : {CKO_PUBLIC_KEY, CKO_PRIVATE_KEY, CKO_SECRET_KEY, CKO_CERTIFICATE})
+      used = used || !find(cls, &id).empty();
+    if (!used) return id;
+  }
+  throw Error(CKR_GENERAL_ERROR, "unique CKA_ID");
+}
+Key Backend::generate(const KeySpec& spec) {
+  if (spec.label.empty() || spec.label.find('\0') != std::string::npos) throw Error(CKR_ARGUMENTS_BAD, "key label");
+  // Tek rol: imza ya da şifre çözme; şifre çözme yalnızca RSA'da.
+  if (spec.sign == spec.decrypt || (spec.decrypt && spec.type != CKK_RSA)) throw Error(CKR_TEMPLATE_INCONSISTENT, "key role");
+  CK_MECHANISM mechanism{}; Bytes params;
+  if (spec.type == CKK_RSA) {
+    if (spec.bits != 2048 && spec.bits != 3072 && spec.bits != 4096) throw Error(CKR_KEY_SIZE_RANGE, "RSA key bits");
+    mechanism.mechanism = CKM_RSA_PKCS_KEY_PAIR_GEN;
+  } else if (spec.type == CKK_EC) {
+    if (spec.bits == 256) params = unhex("06082a8648ce3d030107");
+    else if (spec.bits == 384) params = unhex("06052b81040022");
+    else if (spec.bits == 521) params = unhex("06052b81040023");
+    else throw Error(CKR_DOMAIN_PARAMS_INVALID, "EC curve");
+    mechanism.mechanism = CKM_EC_KEY_PAIR_GEN;
+  } else throw Error(CKR_KEY_TYPE_INCONSISTENT, "key type");
+  std::lock_guard<std::mutex> lock(module_->mutex);
+  auto f = module_->f;
+  if (!f->C_GenerateKeyPair || !f->C_DestroyObject || !f->C_GenerateRandom) throw Error(CKR_FUNCTION_NOT_SUPPORTED, "key generation");
+  const auto session = writer();
+  const auto id = new_id(session);
+  CK_OBJECT_CLASS pub_class = CKO_PUBLIC_KEY, priv_class = CKO_PRIVATE_KEY; CK_KEY_TYPE type = spec.type;
+  CK_BBOOL yes = CK_TRUE, no = CK_FALSE;
+  CK_BBOOL sign = spec.sign ? CK_TRUE : CK_FALSE, decrypt = spec.decrypt ? CK_TRUE : CK_FALSE;
+  CK_BBOOL extractable = spec.extractable ? CK_TRUE : CK_FALSE;
+  CK_ULONG modulus_bits = spec.bits; CK_BYTE exponent[] = {1, 0, 1};
+  auto* id_data = const_cast<unsigned char*>(id.data());
+  auto* label_data = const_cast<char*>(spec.label.data());
+  std::vector<CK_ATTRIBUTE> pub = {
+      {CKA_CLASS, &pub_class, sizeof pub_class}, {CKA_KEY_TYPE, &type, sizeof type}, {CKA_TOKEN, &yes, sizeof yes},
+      {CKA_PRIVATE, &no, sizeof no}, {CKA_ID, id_data, length(id.size())}, {CKA_LABEL, label_data, length(spec.label.size())},
+      {CKA_VERIFY, &sign, sizeof sign}, {CKA_ENCRYPT, &decrypt, sizeof decrypt}, {CKA_WRAP, &no, sizeof no}};
+  std::vector<CK_ATTRIBUTE> priv = {
+      {CKA_CLASS, &priv_class, sizeof priv_class}, {CKA_KEY_TYPE, &type, sizeof type}, {CKA_TOKEN, &yes, sizeof yes},
+      {CKA_PRIVATE, &yes, sizeof yes}, {CKA_SENSITIVE, &yes, sizeof yes}, {CKA_EXTRACTABLE, &extractable, sizeof extractable},
+      {CKA_ID, id_data, length(id.size())}, {CKA_LABEL, label_data, length(spec.label.size())},
+      {CKA_SIGN, &sign, sizeof sign}, {CKA_DECRYPT, &decrypt, sizeof decrypt}, {CKA_UNWRAP, &no, sizeof no}};
+  // Taşınabilir anahtar yalnızca güvenilir bir KEK ile sarılabilir.
+  if (spec.extractable) priv.push_back({CKA_WRAP_WITH_TRUSTED, &yes, sizeof yes});
+  if (spec.type == CKK_RSA) {
+    pub.push_back({CKA_MODULUS_BITS, &modulus_bits, sizeof modulus_bits});
+    pub.push_back({CKA_PUBLIC_EXPONENT, exponent, sizeof exponent});
+  } else {
+    pub.push_back({CKA_EC_PARAMS, params.data(), length(params.size())});
+  }
+  CK_OBJECT_HANDLE pub_handle = CK_INVALID_HANDLE, priv_handle = CK_INVALID_HANDLE;
+  check(f->C_GenerateKeyPair(session, &mechanism, pub.data(), length(pub.size()), priv.data(), length(priv.size()),
+                             &pub_handle, &priv_handle), "C_GenerateKeyPair");
+  // Üretilen anahtar köprünün kullanamayacağı bir durumdaysa token'da bırakılmaz.
+  try { return describe(pub_handle); }
+  catch (...) { f->C_DestroyObject(session, priv_handle); f->C_DestroyObject(session, pub_handle); throw; }
+}
+void Backend::destroy(const Key& key) {
+  std::lock_guard<std::mutex> lock(module_->mutex);
+  if (!module_->f->C_DestroyObject) throw Error(CKR_FUNCTION_NOT_SUPPORTED, "key deletion");
+  const auto priv = find(CKO_PRIVATE_KEY, &key.id);
+  if (priv.empty()) {
+    // Özel nesneler girişten önce görünmeyebilir: "yok" yerine "giriş gerekli" denir.
+    CK_SESSION_INFO state{}; check(module_->f->C_GetSessionInfo(session_, &state), "C_GetSessionInfo");
+    if (state.state == CKS_RO_PUBLIC_SESSION || state.state == CKS_RW_PUBLIC_SESSION)
+      throw Error(CKR_USER_NOT_LOGGED_IN, "private key requires login");
+  }
+  const auto pub = find(CKO_PUBLIC_KEY, &key.id);
+  if (priv.size() != 1 || pub.size() != 1) throw Error(CKR_KEY_HANDLE_INVALID, "key pair missing or ambiguous");
+  const auto session = writer();
+  // Önce özel nesne: açık nesne silinemezse bile özel anahtar kalmamış olur.
+  check(module_->f->C_DestroyObject(session, priv.front()), "C_DestroyObject(private)");
+  check(module_->f->C_DestroyObject(session, pub.front()), "C_DestroyObject(public)");
+}
 Bytes Backend::certificate(const Bytes& id) {
   std::lock_guard<std::mutex> lock(module_->mutex);
   const auto objects = find(CKO_CERTIFICATE, &id);
@@ -181,6 +309,8 @@ Bytes Backend::certificate(const Bytes& id) {
 std::size_t Key::signature_size() const { return type == CKK_RSA ? (bits + 7) / 8 : 2 * ((bits + 7) / 8); }
 Bytes Backend::sign(const Key& key, std::string_view digest, std::string_view padding,
                     unsigned salt, const Bytes& hash) {
+  // İmza rolü olmayan anahtar, token'a gitmeden ve PIN istenmeden reddedilir.
+  if (!key.can_sign) throw Error(CKR_KEY_FUNCTION_NOT_PERMITTED, "key role does not allow signing");
   std::lock_guard<std::mutex> lock(module_->mutex);
   CK_MECHANISM_TYPE hash_alg; CK_RSA_PKCS_MGF_TYPE mgf; Bytes prefix; std::size_t hash_size;
   if (digest == "SHA256") { hash_alg = CKM_SHA256; mgf = CKG_MGF1_SHA256; hash_size = 32; prefix = unhex("3031300d060960864801650304020105000420"); }

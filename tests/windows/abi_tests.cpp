@@ -23,8 +23,10 @@ int wmain(int argc, wchar_t** argv) {
     DWORD size = 0;
     require(table->GetProviderProperty(0, NCRYPT_NAME_PROPERTY, nullptr, 0, &size, 0) == NTE_INVALID_HANDLE);
     NCRYPT_KEY_HANDLE key = 0;
-    require(table->CreatePersistedKey(0, &key, BCRYPT_RSA_ALGORITHM, L"no-create", 0, 0) == NTE_NOT_SUPPORTED);
-    require(table->DeleteKey(0, 0, 0) == NTE_NOT_SUPPORTED);
+    // Üretme ve silme artık destekleniyor (Adım 3): geçersiz tanıtıcı sınırda reddedilmeli.
+    require(table->CreatePersistedKey(0, &key, BCRYPT_RSA_ALGORITHM, L"no-create", 0, 0) == NTE_INVALID_HANDLE && !key);
+    require(table->FinalizeKey(0, 0, 0) == NTE_INVALID_HANDLE);
+    require(table->DeleteKey(0, 0, 0) == NTE_INVALID_HANDLE);
     require(table->ImportKey(0, 0, BCRYPT_RSAPRIVATE_BLOB, nullptr, &key, nullptr, 0, 0) == NTE_NOT_SUPPORTED);
     std::cout << "Official CPDK function table, error boundaries and unsupported operations passed\n";
     FreeLibrary(module); return 0;

@@ -34,10 +34,18 @@ with tempfile.TemporaryDirectory(prefix="bridge-test-") as directory:
     # An out-of-range key (RSA-1024; the bridge accepts RSA 2048-4096) must be
     # skipped by enumeration without hiding the usable keys.
     run(common + ["--keypairgen", "--key-type", "RSA:1024", "--id", "05", "--label", "test-05", "--usage-sign"])
+    # Adım 2 (ad ve rol) için ek anahtarlar:
+    # 06: yalnızca şifre çözme için üretilen RSA anahtarı.
+    run(common + ["--keypairgen", "--key-type", "RSA:2048", "--id", "06", "--label", "test-06", "--usage-decrypt"])
+    # 07 ve 08 aynı etiketi taşır: bu etiketle açmak belirsiz olduğu için reddedilmeli.
+    for key_id in ("07", "08"):
+        run(common + ["--keypairgen", "--key-type", "EC:prime256v1", "--id", key_id, "--label", "duplicate", "--usage-sign"])
+    # 09'un etiketi başka bir anahtarın hex ID'si ("02"): ad önce ID olarak aranmalı.
+    run(common + ["--keypairgen", "--key-type", "EC:prime256v1", "--id", "09", "--label", "02", "--usage-sign"])
     print(run([session_test, module, "bridge-test"], input=pin + "\n"), end="")
     listing = run([cli, "list", module, "bridge-test"])
     listed = {line.split("\t")[0] for line in listing.splitlines() if line}
-    assert listed == {"01", "02", "03", "04"}, listing
+    assert listed == {"01", "02", "03", "04", "06", "07", "08", "09"}, listing
     message = b"PKCS11-CNG-Bridge independent verification\n"
 
     def der_integer(b):
@@ -98,6 +106,66 @@ with tempfile.TemporaryDirectory(prefix="bridge-test-") as directory:
         run(verify)
         truncated += 1
 
+    # Adım 2: anahtarı adıyla açma ve rol kontrolü.
+    def sign_by_name(name, key_id):
+        """`name` ile ECDSA imzası atar ve imzayı `key_id` anahtarının açık anahtarıyla doğrular."""
+        hash_bytes = hashlib.sha256(message).digest()
+        (root / "hash").write_bytes(hash_bytes)
+        run([cli, "sign", module, "bridge-test", name, "SHA256", "ECDSA", 0, root / "hash", root / "signature"], input=pin + "\n")
+        raw = (root / "signature").read_bytes()
+        body = der_integer(raw[:len(raw)//2]) + der_integer(raw[len(raw)//2:])
+        (root / "signature").write_bytes(b"\x30" + bytes([len(body)]) + body)
+        run([openssl, "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", root / (key_id + ".der"),
+             "-in", root / "hash", "-sigfile", root / "signature", "-pkeyopt", "digest:sha256"])
+
+    sign_by_name("test-03", "03")  # benzersiz etiket → 03 numaralı anahtar
+    sign_by_name("02", "02")       # "02" hem 02'nin ID'si hem 09'un etiketi: ID önce gelir
+    (root / "hash").write_bytes(hashlib.sha256(message).digest())
+    for name in ("duplicate", "no-such-key"):  # belirsiz ve bulunmayan ad reddedilmeli
+        run([cli, "sign", module, "bridge-test", name, "SHA256", "ECDSA", 0, root / "hash", root / "signature"],
+            input=pin + "\n", success=False)
+    # 06'nın açık anahtarı imza rolü taşımıyorsa (CKA_VERIFY yok) köprü imzayı reddetmeli.
+    # pkcs11-tool sürümüne göre --usage-decrypt imza rolünü kapatmayabilir; o zaman bu kontrol atlanır.
+    usage = run(common + ["--list-objects", "--type", "pubkey", "--id", "06"])
+    role_checked = "verify" not in usage
+    if role_checked:
+        run([cli, "sign", module, "bridge-test", "06", "SHA256", "PKCS1", 0, root / "hash", root / "signature"],
+            input=pin + "\n", success=False)
+
+    # Adım 3: köprü üzerinden token'da anahtar üretme ve silme.
+    generated = 0
+    for label, kind, role in (("generated-rsa", "RSA2048", "SIGN"), ("generated-ec", "P-256", "SIGN"),
+                              ("generated-decrypt", "RSA2048", "DECRYPT")):
+        new_id = run([cli, "generate", module, "bridge-test", label, kind, role], input=pin + "\n").strip()
+        assert len(new_id) == 32, new_id  # 16 baytlık rastgele CKA_ID
+        # Aynı adla ikinci anahtar üretilememeli.
+        run([cli, "generate", module, "bridge-test", label, kind, role], input=pin + "\n", success=False)
+        hash_bytes = hashlib.sha256(message).digest()
+        (root / "hash").write_bytes(hash_bytes)
+        padding = "ECDSA" if kind.startswith("P-") else "PKCS1"
+        sign = [cli, "sign", module, "bridge-test", label, "SHA256", padding, 0, root / "hash", root / "signature"]
+        if role == "SIGN":
+            # Üretilen anahtar adıyla açılıp imza atmalı; imza açık anahtarla OpenSSL'de doğrulanmalı.
+            run(common + ["--read-object", "--type", "pubkey", "--id", new_id, "--output-file", root / "generated.der"])
+            run(sign, input=pin + "\n")
+            if padding == "ECDSA":
+                raw = (root / "signature").read_bytes()
+                body = der_integer(raw[:len(raw)//2]) + der_integer(raw[len(raw)//2:])
+                (root / "signature").write_bytes(b"\x30" + bytes([len(body)]) + body)
+            verify = [openssl, "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", root / "generated.der",
+                      "-in", root / "hash", "-sigfile", root / "signature", "-pkeyopt", "digest:sha256"]
+            if padding == "PKCS1":
+                verify += ["-pkeyopt", "rsa_padding_mode:pkcs1"]
+            run(verify)
+        else:
+            run(sign, input=pin + "\n", success=False)  # şifre çözme anahtarı imza atamaz
+        run([cli, "delete", module, "bridge-test", label], input=pin + "\n")
+        run(sign, input=pin + "\n", success=False)  # silinen anahtar artık bulunamaz
+        assert new_id not in run(common + ["--list-objects"]), new_id  # özel ve açık nesne token'da kalmamalı
+        generated += 1
+    # EC anahtarı şifre çözme rolüyle üretilemez; tek rol kuralı.
+    run([cli, "generate", module, "bridge-test", "generated-bad", "P-256", "DECRYPT"], input=pin + "\n", success=False)
+
     (root / "hash").write_bytes(hashlib.sha256(message).digest())
     base = [cli, "sign", module, "bridge-test", "01", "SHA256", "PKCS1", "0", root / "hash", root / "sig"]
     run(base, input=secrets.token_hex(12) + "\n", success=False)
@@ -111,3 +179,6 @@ with tempfile.TemporaryDirectory(prefix="bridge-test-") as directory:
     print(f"{tested} RSA/ECDSA signatures verified independently; tampering, wrong PIN, salt, hash, token and key failures checked")
     print(f"{truncated} long-digest ECDSA signatures verified through a module that rejects untruncated input; "
           "out-of-range RSA-1024 key skipped by enumeration")
+    print("keys opened by unique label and by hex ID ahead of a matching label; duplicate and unknown names refused; "
+          + ("decrypt-only key refused for signing" if role_checked else "decrypt-only role check skipped (pkcs11-tool left CKA_VERIFY set)"))
+    print(f"{generated} keys generated in the token by the bridge, used by name and deleted; duplicate names and EC decryption refused")

@@ -35,7 +35,9 @@ openssl dgst -sha256 -binary belge.txt > belge.sha256
 ./build/bridge-cli sign /tam/yol/uretici-pkcs11.so 'Token Etiketi' 01 SHA256 PKCS1 0 belge.sha256 imza.bin
 ```
 
-`01`, liste çıktısındaki hex `CKA_ID` değeridir. İmzalama sırasında PIN terminalden
+`01`, liste çıktısındaki hex `CKA_ID` değeridir. Bu ID'ye sahip anahtar yoksa ad,
+benzersiz bir `CKA_LABEL` olarak da aranır; aynı etiketi taşıyan birden fazla anahtar
+varsa reddedilir. İmzalama sırasında PIN terminalden
 gizlenerek istenir. Token üzerinde aynı ID'ye sahip tek bir açık anahtar ve tek bir
 özel anahtar bulunmalıdır; açık anahtar login öncesinde görünür olmalıdır.
 
@@ -55,7 +57,9 @@ kopyalanmaz. `scripts/build.ps1` KSP'yi ve yardımcı programları derler;
 ```
 
 Windows uygulaması provider adı olarak **`PKCS11 CNG Bridge`**, anahtar adı olarak
-hex `CKA_ID` kullanır. `NCryptSignHash` ilk gerçek imzada PIN penceresi açabilir;
+hex `CKA_ID` (o ID'de anahtar yoksa benzersiz `CKA_LABEL`) kullanır.
+`NCRYPT_KEY_USAGE_PROPERTY`, açık nesnedeki role göre imza (`CKA_VERIFY`) ve/veya
+şifre çözme (`CKA_ENCRYPT`) bildirir. `NCryptSignHash` ilk gerçek imzada PIN penceresi açabilir;
 servis/sessiz kullanımda önce `NCRYPT_PIN_PROPERTY` ile login yapılmalıdır.
 
 Kurulum, CNG/.NET örnekleri, sertifika ve SignTool akışı, kaldırma ve bekleyen
@@ -67,7 +71,10 @@ Windows kontrolleri [kullanım kılavuzunda](docs/usage.tr.md).
 - Açık anahtar listeleme/dışa aktarma; Windows'ta açık anahtarla imza doğrulama.
 - Token'daki DER sertifikayı okuma; eşleşen sertifikayı Windows CurrentUser\My
   deposuna KSP anahtarına bağlı olarak ekleme.
-- Anahtar üretme/ithal etme/silme, özel anahtar dışa aktarma, şifre çözme ve anahtar
+- CNG üzerinden token'da anahtar üretme (RSA 2048/3072/4096, P-256/384/521; tek rol:
+  imza ya da RSA'da şifre çözme) ve anahtar silme. Üretilen anahtar 16 baytlık
+  rastgele `CKA_ID`, verilen adla `CKA_LABEL` ve `CKA_SENSITIVE=TRUE` taşır.
+- Anahtar ithal etme, özel anahtar dışa aktarma, şifre çözme ve anahtar
   anlaşması desteklenmez. `CKA_ALWAYS_AUTHENTICATE` ve PIN-pad akışları desteklenmez.
 
 [Uygulama adımları](IMPLEMENTATION_PLAN.md) · [Doğrulama sınırları](docs/compatibility.md)

@@ -20,8 +20,12 @@ padding is removed; names are otherwise case-sensitive. Configuration is read
 when a provider handle is opened. Restart client processes after changing module
 configuration: loaded modules are shared and retained until process exit.
 
-Key names are lowercase hex CKA_ID values (uppercase input is also accepted),
-not CKA_LABEL strings or slot indexes. Each ID must identify one public and one
+Key names are lowercase hex CKA_ID values (uppercase input is also accepted).
+A name is looked up as a hex CKA_ID first; only if no key has that ID is it
+matched against CKA_LABEL, which must then identify exactly one public key
+(duplicate labels are refused). A key opened by label reports its label as its
+name; a key opened by ID reports the lowercase hex ID. Slot indexes are never
+key names. Each ID must identify one public and one
 private key object of the same type. Public objects must be visible before login.
 A readable certificate object with the same ID is optional.
 

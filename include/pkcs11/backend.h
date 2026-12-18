@@ -20,7 +20,22 @@ struct Key {
   unsigned bits = 0;
   Bytes modulus, exponent, ec_point;
   std::string curve;
+  // Anahtarın rolü, açık nesneden okunur (girişten önce de görünür):
+  // CKA_VERIFY → imza, CKA_ENCRYPT → şifre çözme. Asıl izin yine özel
+  // nesnedeki CKA_SIGN/CKA_DECRYPT ile işlem sırasında kontrol edilir.
+  bool can_sign = false, can_decrypt = false;
   std::size_t signature_size() const;
+};
+// Token'da üretilecek anahtar çifti (Adım 3). Anahtarın tek bir rolü olur:
+// ya imza ya şifre çözme (şifre çözme yalnızca RSA).
+struct KeySpec {
+  CK_KEY_TYPE type = CKK_RSA;
+  unsigned bits = 2048;        // RSA: 2048/3072/4096, EC: 256/384/521
+  std::string label;           // CNG anahtar adı; CKA_LABEL olarak yazılır
+  bool sign = true, decrypt = false;
+  // TRUE ise özel anahtar yalnızca güvenilir (CKA_TRUSTED) bir anahtarla
+  // sarılarak dışarı taşınabilir; düz metin dışa aktarma hiçbir zaman yoktur.
+  bool extractable = false;
 };
 struct Module;
 // A session owns no private-key material. Calls sharing a module are serialized.
@@ -33,6 +48,17 @@ class Backend {
   void login(std::string_view pin);
   std::vector<Key> keys();
   Key key(const Bytes& id);
+  // Anahtarı adıyla açar: ad önce hex CKA_ID olarak aranır (eski davranış),
+  // bulunamazsa CKA_LABEL olarak aranır. Aynı etiketi taşıyan birden fazla
+  // anahtar varsa hangisinin kastedildiği bilinemeyeceği için reddedilir.
+  Key open(const std::string& name);
+  // Ad, hex CKA_ID ya da etiket olarak başka bir anahtar tarafından kullanılıyor mu?
+  bool name_taken(const std::string& name);
+  // Anahtar çiftini token'da üretir: 16 baytlık rastgele CKA_ID (C_GenerateRandom),
+  // CKA_SENSITIVE=TRUE ve istenen rol. Giriş yapılmış olmalıdır.
+  Key generate(const KeySpec& spec);
+  // Anahtarın özel ve açık nesnesini token'dan siler. Giriş yapılmış olmalıdır.
+  void destroy(const Key& key);
   Bytes certificate(const Bytes& id);
   Bytes sign(const Key&, std::string_view digest, std::string_view padding,
              unsigned salt_length, const Bytes& hash);
@@ -40,8 +66,13 @@ class Backend {
   std::shared_ptr<Module> module_;
   CK_SLOT_ID slot_ = 0;
   CK_SESSION_HANDLE session_ = CK_INVALID_HANDLE;
-  std::vector<CK_OBJECT_HANDLE> find(CK_OBJECT_CLASS, const Bytes* id);
+  // Yazma (R/W) oturumu: yalnızca üretme/silme gerektiğinde açılır.
+  CK_SESSION_HANDLE rw_session_ = CK_INVALID_HANDLE;
+  CK_SESSION_HANDLE writer();
+  Bytes new_id(CK_SESSION_HANDLE session);
+  std::vector<CK_OBJECT_HANDLE> find(CK_OBJECT_CLASS, const Bytes* id, const std::string* label = nullptr);
   Bytes attribute(CK_OBJECT_HANDLE, CK_ATTRIBUTE_TYPE);
+  bool flag(CK_OBJECT_HANDLE, CK_ATTRIBUTE_TYPE, bool missing);
   Key describe(CK_OBJECT_HANDLE);
 };
 std::string hex(const Bytes&);
