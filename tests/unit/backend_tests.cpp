@@ -19,5 +19,14 @@ int main() {
   require(invalid_path);
   pkcs11::Key rsa; rsa.bits = 2048; require(rsa.signature_size() == 256);
   pkcs11::Key ec; ec.type = CKK_EC; ec.bits = 521; require(ec.signature_size() == 132);
-  std::cout << "backend utility checks passed\n";
+  pkcs11::Bytes sha512(64), sha256(32);
+  for (std::size_t i = 0; i < sha512.size(); ++i) sha512[i] = static_cast<unsigned char>(i + 1);
+  for (std::size_t i = 0; i < sha256.size(); ++i) sha256[i] = static_cast<unsigned char>(0xff - i);
+  auto leftmost = [](const pkcs11::Bytes& b, std::size_t n) { return pkcs11::Bytes(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(n)); };
+  require(pkcs11::ecdsa_input(sha512, 256) == leftmost(sha512, 32));
+  require(pkcs11::ecdsa_input(sha512, 384) == leftmost(sha512, 48));
+  require(pkcs11::ecdsa_input(sha512, 521) == sha512);
+  require(pkcs11::ecdsa_input(sha256, 256) == sha256);
+  require(pkcs11::ecdsa_input(sha256, 384) == sha256);
+  std::cout << "backend utility and ECDSA truncation checks passed\n";
 }

@@ -49,6 +49,20 @@ if(PKCS11_CNG_BUILD_TESTS)
   add_executable(backend_tests tests/unit/backend_tests.cpp)
   target_link_libraries(backend_tests PRIVATE pkcs11_bridge)
   add_test(NAME backend_tests COMMAND backend_tests)
+  # Test-only PKCS#11 module that rejects over-long CKM_ECDSA input, so the
+  # bridge's own digest truncation is observable (SoftHSM truncates silently).
+  add_library(strict_ecdsa_shim SHARED tests/strict_ecdsa_shim.cpp)
+  set_target_properties(strict_ecdsa_shim PROPERTIES PREFIX "" OUTPUT_NAME strict-ecdsa-shim)
+  target_include_directories(strict_ecdsa_shim PRIVATE include "${PKCS11_INCLUDE_DIR}")
+  if(MSVC)
+    target_compile_definitions(strict_ecdsa_shim PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(strict_ecdsa_shim PRIVATE /W4 /permissive- /EHsc)
+  else()
+    target_compile_options(strict_ecdsa_shim PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
+    if(UNIX AND NOT APPLE)
+      target_link_libraries(strict_ecdsa_shim PRIVATE dl)
+    endif()
+  endif()
 endif()
 
 option(PKCS11_CNG_SOFTHSM_TESTS "Run isolated SoftHSM integration tests" OFF)
@@ -63,7 +77,8 @@ if(PKCS11_CNG_BUILD_TESTS AND PKCS11_CNG_SOFTHSM_TESTS)
   find_library(SOFTHSM_MODULE NAMES softhsm2 PATH_SUFFIXES softhsm REQUIRED)
   add_test(NAME softhsm_signing COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/softhsm.py"
-    $<TARGET_FILE:bridge-cli> "${SOFTHSM_MODULE}" "${SOFTHSM_UTIL}" "${PKCS11_TOOL}" "${OPENSSL_TOOL}" $<TARGET_FILE:session_tests>)
+    $<TARGET_FILE:bridge-cli> "${SOFTHSM_MODULE}" "${SOFTHSM_UTIL}" "${PKCS11_TOOL}" "${OPENSSL_TOOL}" $<TARGET_FILE:session_tests>
+    $<TARGET_FILE:strict_ecdsa_shim>)
   set_tests_properties(softhsm_signing PROPERTIES TIMEOUT 180)
 endif()
 
@@ -95,6 +110,13 @@ if(PKCS11_CNG_BUILD_KSP)
   target_include_directories(bridge-cng-test PRIVATE src/windows)
   target_compile_definitions(bridge-cng-test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(bridge-cng-test PRIVATE bcrypt ncrypt)
+  # Mechanism acceptance matrix: needs an installed provider and a provisioned token,
+  # so it is run manually (docs/windows-testing.md), not by CTest.
+  add_executable(bridge-mechanism-tests tests/windows/mechanism_tests.cpp)
+  target_include_directories(bridge-mechanism-tests PRIVATE src/windows)
+  target_compile_definitions(bridge-mechanism-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(bridge-mechanism-tests PRIVATE /W4 /permissive- /EHsc /utf-8)
+  target_link_libraries(bridge-mechanism-tests PRIVATE pkcs11_bridge bcrypt ncrypt advapi32)
   if(PKCS11_CNG_BUILD_TESTS)
     add_test(NAME bridge_register_exports COMMAND bridge-register --check)
     add_executable(ksp_abi_tests tests/windows/abi_tests.cpp)
