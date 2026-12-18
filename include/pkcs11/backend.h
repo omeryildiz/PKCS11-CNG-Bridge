@@ -62,6 +62,9 @@ class Backend {
   Bytes certificate(const Bytes& id);
   Bytes sign(const Key&, std::string_view digest, std::string_view padding,
              unsigned salt_length, const Bytes& hash);
+  // RSA-OAEP şifre çözme (Adım 4): SHA256/SHA384/SHA512, MGF1 aynı özetle,
+  // etiket (label) yok. Şifre çözme token'da yapılır; giriş yapılmış olmalıdır.
+  Bytes decrypt(const Key&, std::string_view digest, const Bytes& cipher);
  private:
   std::shared_ptr<Module> module_;
   CK_SLOT_ID slot_ = 0;
@@ -70,6 +73,7 @@ class Backend {
   CK_SESSION_HANDLE rw_session_ = CK_INVALID_HANDLE;
   CK_SESSION_HANDLE writer();
   Bytes new_id(CK_SESSION_HANDLE session);
+  CK_OBJECT_HANDLE private_key(const Key& key);
   std::vector<CK_OBJECT_HANDLE> find(CK_OBJECT_CLASS, const Bytes* id, const std::string* label = nullptr);
   Bytes attribute(CK_OBJECT_HANDLE, CK_ATTRIBUTE_TYPE);
   bool flag(CK_OBJECT_HANDLE, CK_ATTRIBUTE_TYPE, bool missing);

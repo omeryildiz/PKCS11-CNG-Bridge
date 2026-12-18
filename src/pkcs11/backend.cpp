@@ -283,22 +283,57 @@ Key Backend::generate(const KeySpec& spec) {
   try { return describe(pub_handle); }
   catch (...) { f->C_DestroyObject(session, priv_handle); f->C_DestroyObject(session, pub_handle); throw; }
 }
-void Backend::destroy(const Key& key) {
-  std::lock_guard<std::mutex> lock(module_->mutex);
-  if (!module_->f->C_DestroyObject) throw Error(CKR_FUNCTION_NOT_SUPPORTED, "key deletion");
+// Anahtarın tek özel nesnesi (modül kilidi altında). Özel nesneler girişten önce
+// görünmeyebilir: bu durumda "yok" yerine "giriş gerekli" denir.
+CK_OBJECT_HANDLE Backend::private_key(const Key& key) {
   const auto priv = find(CKO_PRIVATE_KEY, &key.id);
   if (priv.empty()) {
-    // Özel nesneler girişten önce görünmeyebilir: "yok" yerine "giriş gerekli" denir.
     CK_SESSION_INFO state{}; check(module_->f->C_GetSessionInfo(session_, &state), "C_GetSessionInfo");
     if (state.state == CKS_RO_PUBLIC_SESSION || state.state == CKS_RW_PUBLIC_SESSION)
       throw Error(CKR_USER_NOT_LOGGED_IN, "private key requires login");
   }
+  if (priv.size() != 1) throw Error(CKR_KEY_HANDLE_INVALID, "private key id missing or ambiguous");
+  return priv.front();
+}
+void Backend::destroy(const Key& key) {
+  std::lock_guard<std::mutex> lock(module_->mutex);
+  if (!module_->f->C_DestroyObject) throw Error(CKR_FUNCTION_NOT_SUPPORTED, "key deletion");
+  const auto priv = private_key(key);
   const auto pub = find(CKO_PUBLIC_KEY, &key.id);
-  if (priv.size() != 1 || pub.size() != 1) throw Error(CKR_KEY_HANDLE_INVALID, "key pair missing or ambiguous");
+  if (pub.size() != 1) throw Error(CKR_KEY_HANDLE_INVALID, "public key missing or ambiguous");
   const auto session = writer();
   // Önce özel nesne: açık nesne silinemezse bile özel anahtar kalmamış olur.
-  check(module_->f->C_DestroyObject(session, priv.front()), "C_DestroyObject(private)");
+  check(module_->f->C_DestroyObject(session, priv), "C_DestroyObject(private)");
   check(module_->f->C_DestroyObject(session, pub.front()), "C_DestroyObject(public)");
+}
+Bytes Backend::decrypt(const Key& key, std::string_view digest, const Bytes& cipher) {
+  // Şifre çözme rolü olmayan anahtar, token'a gitmeden ve PIN istenmeden reddedilir.
+  if (key.type != CKK_RSA || !key.can_decrypt) throw Error(CKR_KEY_FUNCTION_NOT_PERMITTED, "key role does not allow decryption");
+  CK_RSA_PKCS_OAEP_PARAMS oaep{};
+  if (digest == "SHA256") oaep = {CKM_SHA256, CKG_MGF1_SHA256, CKZ_DATA_SPECIFIED, nullptr, 0};
+  else if (digest == "SHA384") oaep = {CKM_SHA384, CKG_MGF1_SHA384, CKZ_DATA_SPECIFIED, nullptr, 0};
+  else if (digest == "SHA512") oaep = {CKM_SHA512, CKG_MGF1_SHA512, CKZ_DATA_SPECIFIED, nullptr, 0};
+  else throw Error(CKR_MECHANISM_PARAM_INVALID, "OAEP digest");
+  // RSA şifreli metni tam olarak modülüs uzunluğundadır.
+  const std::size_t modulus_size = (key.bits + 7) / 8;
+  if (cipher.size() != modulus_size) throw Error(CKR_ENCRYPTED_DATA_LEN_RANGE, "RSA ciphertext length");
+  std::lock_guard<std::mutex> lock(module_->mutex);
+  auto f = module_->f;
+  if (!f->C_DecryptInit || !f->C_Decrypt) throw Error(CKR_FUNCTION_NOT_SUPPORTED, "decryption");
+  CK_MECHANISM mechanism{CKM_RSA_PKCS_OAEP, &oaep, sizeof oaep};
+  CK_MECHANISM_INFO info{};
+  check(f->C_GetMechanismInfo(slot_, CKM_RSA_PKCS_OAEP, &info), "C_GetMechanismInfo");
+  if (!(info.flags & CKF_DECRYPT)) throw Error(CKR_MECHANISM_INVALID, "mechanism cannot decrypt");
+  const auto object = private_key(key);
+  if (scalar<CK_KEY_TYPE>(attribute(object, CKA_KEY_TYPE)) != CKK_RSA || !flag(object, CKA_DECRYPT, false))
+    throw Error(CKR_KEY_FUNCTION_NOT_PERMITTED, "key cannot decrypt");
+  // İmzadaki gibi: her işlemde PIN isteyen anahtarlar desteklenmez.
+  if (flag(object, CKA_ALWAYS_AUTHENTICATE, false)) throw Error(CKR_FUNCTION_NOT_SUPPORTED, "CKA_ALWAYS_AUTHENTICATE");
+  Bytes plain(modulus_size); CK_ULONG size = length(plain.size());
+  check(f->C_DecryptInit(session_, &mechanism, object), "C_DecryptInit");
+  check(f->C_Decrypt(session_, const_cast<unsigned char*>(cipher.data()), length(cipher.size()), plain.data(), &size), "C_Decrypt");
+  if (size > plain.size()) throw Error(CKR_GENERAL_ERROR, "plaintext length");
+  plain.resize(size); return plain;
 }
 Bytes Backend::certificate(const Bytes& id) {
   std::lock_guard<std::mutex> lock(module_->mutex);

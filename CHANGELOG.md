@@ -24,3 +24,6 @@
   create RSA 2048/3072/4096 or P-256/384/521 pairs in the token (16-byte random CKA_ID,
   the CNG name as CKA_LABEL, CKA_SENSITIVE, a single role, optional wrap-only export),
   and `NCryptDeleteKey` destroys both objects. `bridge-cli` gained `generate` and `delete`.
+- RSA-OAEP decryption in the token (`NCryptDecrypt`, SHA-256/384/512, no label) and
+  public-key OAEP encryption (`NCryptEncrypt`, BCrypt) for keys with the decryption role;
+  the algorithm list reports asymmetric encryption for them. `bridge-cli` gained `decrypt`.

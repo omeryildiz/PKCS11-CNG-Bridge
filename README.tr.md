@@ -74,7 +74,10 @@ Windows kontrolleri [kullanım kılavuzunda](docs/usage.tr.md).
 - CNG üzerinden token'da anahtar üretme (RSA 2048/3072/4096, P-256/384/521; tek rol:
   imza ya da RSA'da şifre çözme) ve anahtar silme. Üretilen anahtar 16 baytlık
   rastgele `CKA_ID`, verilen adla `CKA_LABEL` ve `CKA_SENSITIVE=TRUE` taşır.
-- Anahtar ithal etme, özel anahtar dışa aktarma, şifre çözme ve anahtar
-  anlaşması desteklenmez. `CKA_ALWAYS_AUTHENTICATE` ve PIN-pad akışları desteklenmez.
+- RSA-OAEP ile şifre çözme (SHA-256/384/512, MGF1 aynı özetle, etiketsiz) token'da
+  yapılır; `NCryptEncrypt` yalnızca açık anahtarla (BCrypt) şifreler. İkisi de yalnızca
+  şifre çözme rolündeki anahtarlarla çalışır.
+- Anahtar ithal etme, özel anahtar dışa aktarma, PKCS#1 v1.5 / dolgusuz RSA şifre
+  çözme ve anahtar anlaşması desteklenmez. `CKA_ALWAYS_AUTHENTICATE` ve PIN-pad akışları desteklenmez.
 
 [Uygulama adımları](IMPLEMENTATION_PLAN.md) · [Doğrulama sınırları](docs/compatibility.md)

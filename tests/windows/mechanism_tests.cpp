@@ -221,6 +221,18 @@ class Token {
     return out;
   }
   CK_RV destroy(CK_OBJECT_HANDLE h) { return f_->C_DestroyObject(session_, h); }
+  // Token SHA-256'lı OAEP'i kabul ediyor mu? (Örneğin SoftHSM 2.5 yalnızca SHA-1 kabul eder.)
+  // Yalnızca işlem başlatılır, sonra geçersiz bir girdiyle hemen sonlandırılır; şifre çözülmez.
+  CK_RV probe_oaep_sha256(CK_OBJECT_HANDLE key) {
+    CK_RSA_PKCS_OAEP_PARAMS params{CKM_SHA256, CKG_MGF1_SHA256, CKZ_DATA_SPECIFIED, nullptr, 0};
+    CK_MECHANISM mechanism{CKM_RSA_PKCS_OAEP, &params, sizeof params};
+    const auto rv = f_->C_DecryptInit(session_, &mechanism, key);
+    if (rv == CKR_OK) {
+      CK_BYTE input[1] = {0}, output[1024]; CK_ULONG n = sizeof output;
+      f_->C_Decrypt(session_, input, sizeof input, output, &n);  // 1 bayt geçersiz: işlem sonlanır
+    }
+    return rv;
+  }
 
   void generate_pair(const Bytes& id, const std::string& label, CK_KEY_TYPE type, unsigned bits, Role role, bool transportable) {
     CK_OBJECT_CLASS pub_class = CKO_PUBLIC_KEY, priv_class = CKO_PRIVATE_KEY;
@@ -333,6 +345,13 @@ struct BKey { BCRYPT_KEY_HANDLE h = nullptr; ~BKey() { if (h) BCryptDestroyKey(h
 
 void need(const Spec& s) {
   if (!available.count(s.name)) throw Skip(bridge::utf8(s.name) + " anahtarı token'da yok; önce --provision çalıştırın");
+}
+// Token SHA-2'li OAEP'i desteklemiyorsa köprünün OAEP şifre çözmesi bu ortamda doğrulanamaz.
+bool token_oaep_sha2 = true;
+std::string token_oaep_note;
+void need_oaep() {
+  if (!token_oaep_sha2) throw Skip("token SHA-256 ile OAEP'i kabul etmiyor (" + token_oaep_note + "; örneğin SoftHSM 2.5 yalnızca SHA-1 "
+                                   "kabul eder). Köprünün OAEP şifre çözmesi bu ortamda doğrulanamaz.");
 }
 SECURITY_STATUS open_key(const std::wstring& name, NKey& k) {
   return NCryptOpenKey(provider, &k.h, name.c_str(), 0, NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG);
@@ -552,7 +571,7 @@ void oaep_tests() {
   for (const auto& s : rsa_decrypt)
     for (const auto& d : digests)
       run("Şifre çözme CKM_RSA_PKCS_OAEP", title(s) + " " + d.name, [&] {
-        need(s);
+        need(s); need_oaep();
         NKey k; open_required(s.name, k);
         const auto blob = export_public(k.h);
         const auto plain = random_bytes(32);
@@ -575,12 +594,44 @@ void oaep_tests() {
     require_ok(NCryptEncrypt(k.h, const_cast<PBYTE>(plain.data()), static_cast<DWORD>(plain.size()), &oaep, cipher.data(), n, &n,
                              NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG), "NCryptEncrypt");
     cipher.resize(n); supports_encrypt = true;
+    // Şifreleme açık anahtarla yapıldı; sonucu yalnızca token çözebilir.
+    if (!token_oaep_sha2)
+      throw Skip("şifreleme çalıştı (" + std::to_string(n) + " bayt) ama token SHA-256 ile OAEP'i kabul etmediği için sonuç "
+                 "token'da doğrulanamadı");
     Bytes out; const auto status = decrypt(k.h, cipher, &oaep, NCRYPT_PAD_OAEP_FLAG, out);
     if (status == static_cast<SECURITY_STATUS>(NTE_NOT_SUPPORTED))
       throw Skip("şifreleme çalıştı ama şifre çözme olmadığı için sonuç doğrulanamadı");
     require_ok(status, "NCryptDecrypt");
     require(out == plain, "şifrelenip çözülen veri aynı değil");
     return "şifrelenen veri token'da doğru çözüldü";
+  });
+  // Adım 4: OAEP'in sınır durumları.
+  const std::string group = "Şifre çözme CKM_RSA_PKCS_OAEP";
+  run(group, "Bozulmuş şifreli metin reddedilmeli (RSA-2048 SHA-256)", [&] {
+    need(rsa_decrypt[0]); need_oaep(); NKey k; open_required(rsa_decrypt[0].name, k);
+    BCRYPT_OAEP_PADDING_INFO oaep{BCRYPT_SHA256_ALGORITHM, nullptr, 0};
+    auto cipher = bcrypt_encrypt(export_public(k.h), &oaep, BCRYPT_PAD_OAEP, random_bytes(32));
+    cipher.back() ^= 1;
+    Bytes out; return refused(decrypt(k.h, cipher, &oaep, NCRYPT_PAD_OAEP_FLAG, out), "bozulmuş şifreli metin") + vacuous(supports_decrypt, "şifre çözme");
+  });
+  run(group, "Kısa tampon: NTE_BUFFER_TOO_SMALL ve gerçek düz metin boyu", [&] {
+    need(rsa_decrypt[0]); need_oaep(); NKey k; open_required(rsa_decrypt[0].name, k);
+    BCRYPT_OAEP_PADDING_INFO oaep{BCRYPT_SHA256_ALGORITHM, nullptr, 0};
+    const auto cipher = bcrypt_encrypt(export_public(k.h), &oaep, BCRYPT_PAD_OAEP, random_bytes(32));
+    BYTE small[8]{}; DWORD n = 0;
+    const auto status = NCryptDecrypt(k.h, const_cast<PBYTE>(cipher.data()), static_cast<DWORD>(cipher.size()), &oaep, small,
+                                      sizeof small, &n, NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG);
+    require_ok(status == static_cast<SECURITY_STATUS>(NTE_BUFFER_TOO_SMALL) ? ERROR_SUCCESS : status, "NCryptDecrypt (kısa tampon)");
+    require(status == static_cast<SECURITY_STATUS>(NTE_BUFFER_TOO_SMALL), "kısa tampon kabul edildi");
+    require(n == 32, "bildirilen boyut " + std::to_string(n) + "; beklenen 32");
+    return "ret: " + code(status) + "; gereken boyut 32";
+  });
+  run(group, "Etiketli (label) OAEP reddedilmeli", [&] {
+    need(rsa_decrypt[0]); NKey k; open_required(rsa_decrypt[0].name, k);
+    BYTE label[] = {'m', 't'};
+    BCRYPT_OAEP_PADDING_INFO oaep{BCRYPT_SHA256_ALGORITHM, label, sizeof label};
+    const auto cipher = bcrypt_encrypt(export_public(k.h), &oaep, BCRYPT_PAD_OAEP, random_bytes(32));
+    Bytes out; return refused(decrypt(k.h, cipher, &oaep, NCRYPT_PAD_OAEP_FLAG, out), "etiketli OAEP");  // köprünün kendi kontrolü: token'a gitmez
   });
 }
 void role_tests() {
@@ -697,6 +748,7 @@ void generation_tests() {
       if (c.role == Role::Sign) return detail + "; " + sign_and_verify(k.h, c.type, c.bits, blob);
       BCRYPT_OAEP_PADDING_INFO oaep{BCRYPT_SHA256_ALGORITHM, nullptr, 0};
       const auto plain = random_bytes(32);
+      if (!token_oaep_sha2) return detail + "; token SHA-256 ile OAEP'i kabul etmediği için kullanım denenmedi";
       Bytes out; const auto status = decrypt(k.h, bcrypt_encrypt(blob, &oaep, BCRYPT_PAD_OAEP, plain), &oaep, NCRYPT_PAD_OAEP_FLAG, out);
       if (status == static_cast<SECURITY_STATUS>(NTE_NOT_SUPPORTED)) return detail + "; şifre çözme olmadığı için kullanım denenmedi";
       require_ok(status, "NCryptDecrypt"); require(out == plain, "çözülen veri aynı değil");
@@ -1045,6 +1097,17 @@ int tests(Token& t, const std::string& module_path, const std::string& label, co
   specs.push_back(rsa_8192);
   for (const auto& s : specs) if (!t.by_id(CKO_PRIVATE_KEY, id_of(s.name)).empty()) available.insert(s.name);
   if (available.empty()) std::cerr << "Uyarı: hazırlanmış test anahtarı bulunamadı; önce --provision çalıştırın.\n";
+  // Token'ın kendisi SHA-256'lı OAEP'i desteklemiyorsa OAEP satırları KALDI değil ATLANDI olur.
+  if (available.count(rsa_decrypt[0].name)) {
+    const auto objects = t.by_id(CKO_PRIVATE_KEY, id_of(rsa_decrypt[0].name));
+    if (objects.size() == 1) {
+      const auto rv = t.probe_oaep_sha256(objects[0]);
+      if (rv == CKR_ARGUMENTS_BAD || rv == CKR_MECHANISM_PARAM_INVALID || rv == CKR_MECHANISM_INVALID) {
+        token_oaep_sha2 = false; token_oaep_note = "C_DecryptInit: " + code(static_cast<long>(rv));
+        std::cerr << "Not: token SHA-256 ile OAEP'i kabul etmiyor (" << token_oaep_note << "); OAEP satırları ATLANDI olacak.\n";
+      }
+    }
+  }
 
   std::wstring lower(bridge::wide(module_path));
   for (auto& c : lower) c = static_cast<wchar_t>(towlower(c));

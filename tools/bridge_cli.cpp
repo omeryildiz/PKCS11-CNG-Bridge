@@ -53,7 +53,8 @@ void write(const char* path, const pkcs11::Bytes& bytes) {
 int main(int argc, char** argv) {
   try {
     if (argc < 4) throw std::invalid_argument("usage: bridge-cli list MODULE TOKEN | sign MODULE TOKEN ID|LABEL SHA256|SHA384|SHA512 PKCS1|PSS|ECDSA SALT DIGEST_FILE SIGNATURE_FILE | certificate MODULE TOKEN ID DER_FILE"
-                                              " | generate MODULE TOKEN LABEL RSA2048|RSA3072|RSA4096|P-256|P-384|P-521 SIGN|DECRYPT | delete MODULE TOKEN ID|LABEL");
+                                              " | generate MODULE TOKEN LABEL RSA2048|RSA3072|RSA4096|P-256|P-384|P-521 SIGN|DECRYPT | delete MODULE TOKEN ID|LABEL"
+                                              " | decrypt MODULE TOKEN ID|LABEL SHA256|SHA384|SHA512 CIPHER_FILE PLAIN_FILE");
     pkcs11::Backend backend(argv[2], argv[3]);
     const std::string command(argv[1]);
     if (command == "list" && argc == 4) {
@@ -86,6 +87,18 @@ int main(int argc, char** argv) {
       const auto key = backend.open(argv[4]);
       Pin pin; read_pin(pin); backend.login(pin.text);
       backend.destroy(key);
+    } else if (command == "decrypt" && argc == 8) {
+      // RSA-OAEP ile şifrelenmiş veriyi token'da çözer (etiketsiz, MGF1 aynı özetle).
+      const auto key = backend.open(argv[4]);
+      std::ifstream file(argv[6], std::ios::binary);
+      if (!file) throw std::runtime_error("cannot read ciphertext file");
+      const pkcs11::Bytes cipher{std::istreambuf_iterator<char>(file), {}};
+      if (cipher.size() > 1024) throw std::runtime_error("ciphertext too long");
+      Pin pin; read_pin(pin); backend.login(pin.text);
+      auto plain = backend.decrypt(key, argv[5], cipher);
+      write(argv[7], plain);
+      // Düz metin bellekte bırakılmaz.
+      volatile unsigned char* p = plain.data(); for (std::size_t i = 0; i < plain.size(); ++i) p[i] = 0;
     } else throw std::invalid_argument("invalid command or argument count");
     return 0;
   } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

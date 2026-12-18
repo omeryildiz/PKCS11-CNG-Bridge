@@ -46,6 +46,7 @@ SECURITY_STATUS status(CK_RV rv) {
     case CKR_MECHANISM_INVALID: case CKR_FUNCTION_NOT_SUPPORTED: case CKR_KEY_TYPE_INCONSISTENT: case CKR_DOMAIN_PARAMS_INVALID: return NTE_NOT_SUPPORTED;
     case CKR_DATA_LEN_RANGE: case CKR_KEY_SIZE_RANGE: return NTE_BAD_LEN;
     case CKR_TEMPLATE_INCONSISTENT: return NTE_INVALID_PARAMETER;
+    case CKR_ENCRYPTED_DATA_INVALID: case CKR_ENCRYPTED_DATA_LEN_RANGE: return NTE_BAD_DATA;
     case CKR_SESSION_READ_ONLY: case CKR_TOKEN_WRITE_PROTECTED: return NTE_PERM;
     default: return NTE_INTERNAL_ERROR;
   }
@@ -271,18 +272,23 @@ SECURITY_STATUS WINAPI enum_keys(NCRYPT_PROV_HANDLE p, LPCWSTR scope, NCryptKeyN
 SECURITY_STATUS WINAPI enum_algorithms(NCRYPT_PROV_HANDLE p, DWORD operations, DWORD* count, NCryptAlgorithmName** out, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
     flags(f); provider(p); if (!count || !out) return NTE_INVALID_PARAMETER; *count = 0; *out = nullptr;
-    if (operations && !(operations & NCRYPT_SIGNATURE_OPERATION)) return ERROR_SUCCESS;
-    const auto available = provider(p)->backend->keys(); std::set<std::wstring> names;
-    // Yalnızca imza atabilen anahtarların algoritmaları imza algoritması sayılır.
-    for (const auto& k : available) if (k.can_sign) names.insert(algorithm(k));
+    // Her algoritma için token'daki anahtarların rollerinden gelen işlemler:
+    // imza rolü → imza, şifre çözme rolü (RSA) → asimetrik şifreleme.
+    std::map<std::wstring, DWORD> names;
+    for (const auto& k : provider(p)->backend->keys()) {
+      DWORD ops = (k.can_sign ? NCRYPT_SIGNATURE_OPERATION : 0u) | (k.can_decrypt ? NCRYPT_ASYMMETRIC_ENCRYPTION_OPERATION : 0u);
+      if (operations) ops &= operations;
+      if (ops) names[algorithm(k)] |= ops;
+    }
     if (names.empty()) return ERROR_SUCCESS;
     std::size_t size = names.size() * sizeof(NCryptAlgorithmName);
-    for (const auto& name : names) size += (name.size() + 1) * sizeof(wchar_t);
+    for (const auto& entry : names) size += (entry.first.size() + 1) * sizeof(wchar_t);
     auto bytes = allocate(size); auto list = reinterpret_cast<NCryptAlgorithmName*>(bytes);
     auto text = reinterpret_cast<wchar_t*>(bytes + names.size() * sizeof(NCryptAlgorithmName)); std::size_t i = 0;
-    for (const auto& name : names) {
+    for (const auto& [name, ops] : names) {
       list[i].pszName = text; std::memcpy(text, name.c_str(), (name.size() + 1) * sizeof(wchar_t)); text += name.size() + 1;
-      list[i].dwClass = NCRYPT_SIGNATURE_INTERFACE; list[i].dwAlgOperations = NCRYPT_SIGNATURE_OPERATION; ++i;
+      list[i].dwClass = (ops & NCRYPT_ASYMMETRIC_ENCRYPTION_OPERATION) ? NCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE : NCRYPT_SIGNATURE_INTERFACE;
+      list[i].dwAlgOperations = ops; ++i;
     }
     *count = static_cast<DWORD>(names.size()); *out = list; return ERROR_SUCCESS;
   });
@@ -290,7 +296,7 @@ SECURITY_STATUS WINAPI enum_algorithms(NCRYPT_PROV_HANDLE p, DWORD operations, D
 SECURITY_STATUS WINAPI is_supported(NCRYPT_PROV_HANDLE p, LPCWSTR name, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
     flags(f); if (!name) return NTE_INVALID_PARAMETER;
-    for (const auto& k : provider(p)->backend->keys()) if (k.can_sign && equal(name, algorithm(k))) return ERROR_SUCCESS;
+    for (const auto& k : provider(p)->backend->keys()) if ((k.can_sign || k.can_decrypt) && equal(name, algorithm(k))) return ERROR_SUCCESS;
     return NTE_NOT_SUPPORTED;
   });
 }
@@ -373,6 +379,65 @@ SECURITY_STATUS WINAPI verify_signature(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE 
     return BCryptVerifySignature(public_key.key, info, hash, size, signature, signature_size, options.bcrypt_flags) < 0 ? NTE_BAD_SIGNATURE : ERROR_SUCCESS;
   });
 }
+// Adım 4: RSA-OAEP. Dolgu bilgisinden özet adını alır; yalnızca SHA-256/384/512 ve
+// etiketsiz OAEP kabul edilir. PKCS#1 v1.5 ve dolgusuz RSA kapsam dışıdır.
+std::string oaep_digest(void* info, DWORD f) {
+  flags(f, NCRYPT_SILENT_FLAG | NCRYPT_PAD_OAEP_FLAG | NCRYPT_PAD_PKCS1_FLAG | NCRYPT_NO_PADDING_FLAG);
+  if ((f & ~NCRYPT_SILENT_FLAG) != NCRYPT_PAD_OAEP_FLAG) throw static_cast<SECURITY_STATUS>(NTE_NOT_SUPPORTED);
+  if (!info) throw static_cast<SECURITY_STATUS>(NTE_INVALID_PARAMETER);
+  const auto oaep = static_cast<BCRYPT_OAEP_PADDING_INFO*>(info);
+  if (oaep->cbLabel) throw static_cast<SECURITY_STATUS>(NTE_NOT_SUPPORTED);
+  if (equal(oaep->pszAlgId, BCRYPT_SHA256_ALGORITHM)) return "SHA256";
+  if (equal(oaep->pszAlgId, BCRYPT_SHA384_ALGORITHM)) return "SHA384";
+  if (equal(oaep->pszAlgId, BCRYPT_SHA512_ALGORITHM)) return "SHA512";
+  throw static_cast<SECURITY_STATUS>(NTE_NOT_SUPPORTED);  // SHA-1 ve diğerleri
+}
+std::size_t oaep_hash_size(const std::string& digest) { return digest == "SHA256" ? 32 : digest == "SHA384" ? 48 : 64; }
+// Şifre çözme token'da yapılır; özel anahtar hiçbir zaman yazılıma gelmez.
+SECURITY_STATUS WINAPI decrypt(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, PBYTE input, DWORD input_size, void* info,
+    PBYTE out, DWORD capacity, DWORD* result, DWORD f) {
+  return call([&]() -> SECURITY_STATUS {
+    auto& k = ready(p, h); if (!input || !result) return NTE_INVALID_PARAMETER;
+    // Şifre çözme rolü olmayan anahtar, PIN istenmeden reddedilir.
+    if (k.value.type != CKK_RSA || !k.value.can_decrypt) return NTE_PERM;
+    const auto digest = oaep_digest(info, f);
+    const std::size_t modulus_size = (k.value.bits + 7) / 8;
+    // Boyut sorgusu token'a gitmez: en uzun olası düz metin boyu bildirilir.
+    if (!out) { *result = static_cast<DWORD>(modulus_size - 2 * oaep_hash_size(digest) - 2); return ERROR_SUCCESS; }
+    struct Plain { Bytes bytes; ~Plain() { if (!bytes.empty()) SecureZeroMemory(bytes.data(), bytes.size()); } } plain;
+    const Bytes cipher(input, input + input_size);
+    try { plain.bytes = k.provider->backend->decrypt(k.value, digest, cipher); }
+    catch (const pkcs11::Error& e) {
+      if (e.value != CKR_USER_NOT_LOGGED_IN || (f & NCRYPT_SILENT_FLAG)) throw;
+      prompt_login(*k.provider);
+      plain.bytes = k.provider->backend->decrypt(k.value, digest, cipher);
+    }
+    return output(plain.bytes.data(), plain.bytes.size(), out, capacity, result);
+  });
+}
+// Şifreleme yalnızca açık anahtarla yapılır (BCrypt), özel anahtar gerekmez. Yine de
+// yalnızca şifre çözme rolündeki anahtarlar için izin verilir.
+SECURITY_STATUS WINAPI encrypt(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, PBYTE input, DWORD input_size, void* info,
+    PBYTE out, DWORD capacity, DWORD* result, DWORD f) {
+  return call([&]() -> SECURITY_STATUS {
+    const auto& k = ready(p, h).value; if (!result || (!input && input_size)) return NTE_INVALID_PARAMETER;
+    if (k.type != CKK_RSA || !k.can_decrypt) return NTE_PERM;
+    const auto digest = oaep_digest(info, f);
+    const std::size_t modulus_size = (k.bits + 7) / 8;
+    if (input_size > modulus_size - 2 * oaep_hash_size(digest) - 2) return NTE_INVALID_PARAMETER;
+    if (!out) { *result = static_cast<DWORD>(modulus_size); return ERROR_SUCCESS; }
+    if (capacity < modulus_size) { *result = static_cast<DWORD>(modulus_size); return NTE_BUFFER_TOO_SMALL; }
+    const auto blob = public_blob(k);
+    struct PublicKey { BCRYPT_ALG_HANDLE alg = nullptr; BCRYPT_KEY_HANDLE key = nullptr;
+      ~PublicKey() { if (key) BCryptDestroyKey(key); if (alg) BCryptCloseAlgorithmProvider(alg, 0); } } public_key;
+    if (BCryptOpenAlgorithmProvider(&public_key.alg, BCRYPT_RSA_ALGORITHM, nullptr, 0) < 0) return NTE_INTERNAL_ERROR;
+    if (BCryptImportKeyPair(public_key.alg, nullptr, BCRYPT_RSAPUBLIC_BLOB, &public_key.key,
+        const_cast<PUCHAR>(blob.data()), static_cast<ULONG>(blob.size()), 0) < 0) return NTE_BAD_DATA;
+    ULONG written = 0;
+    if (BCryptEncrypt(public_key.key, input, input_size, info, nullptr, 0, out, capacity, &written, BCRYPT_PAD_OAEP) < 0) return NTE_INTERNAL_ERROR;
+    *result = written; return ERROR_SUCCESS;
+  });
+}
 // Adım 3: anahtar üretme. Bu çağrı token'a dokunmaz; yalnızca bekleyen bir anahtar
 // tanıtıcısı açar. Asıl üretim NCryptFinalizeKey'de yapılır.
 SECURITY_STATUS WINAPI create_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE* out, LPCWSTR alg, LPCWSTR name, DWORD spec, DWORD f) {
@@ -449,8 +514,8 @@ NCRYPT_KEY_STORAGE_FUNCTION_TABLE make_table() {
   t.EnumKeys = enum_keys; t.EnumAlgorithms = enum_algorithms; t.IsAlgSupported = is_supported;
   t.ExportKey = export_key; t.SignHash = sign_hash; t.VerifySignature = verify_signature;
   t.CreatePersistedKey = create_key; t.FinalizeKey = finalize_key; t.DeleteKey = delete_key;
+  t.Encrypt = encrypt; t.Decrypt = decrypt;
 #define UNSUPPORTED(field) t.field = &Unsupported<decltype(t.field)>::invoke
-  UNSUPPORTED(Encrypt); UNSUPPORTED(Decrypt);
   UNSUPPORTED(ImportKey); UNSUPPORTED(PromptUser); UNSUPPORTED(NotifyChangeKey); UNSUPPORTED(SecretAgreement); UNSUPPORTED(DeriveKey); UNSUPPORTED(FreeSecret);
 #undef UNSUPPORTED
   return t;

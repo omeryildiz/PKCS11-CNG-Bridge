@@ -166,6 +166,45 @@ with tempfile.TemporaryDirectory(prefix="bridge-test-") as directory:
     # EC anahtarı şifre çözme rolüyle üretilemez; tek rol kuralı.
     run([cli, "generate", module, "bridge-test", "generated-bad", "P-256", "DECRYPT"], input=pin + "\n", success=False)
 
+    # Adım 4: RSA-OAEP. OpenSSL açık anahtarla şifreler, köprü token'da çözer.
+    decrypt_id = run([cli, "generate", module, "bridge-test", "oaep-decrypt", "RSA2048", "DECRYPT"], input=pin + "\n").strip()
+    run([cli, "generate", module, "bridge-test", "oaep-sign", "RSA2048", "SIGN"], input=pin + "\n")
+    run(common + ["--read-object", "--type", "pubkey", "--id", decrypt_id, "--output-file", root / "oaep.der"])
+    def oaep_encrypt(digest, plain):
+        (root / "plain").write_bytes(plain)
+        run([openssl, "pkeyutl", "-encrypt", "-pubin", "-keyform", "DER", "-inkey", root / "oaep.der",
+             "-in", root / "plain", "-out", root / "cipher", "-pkeyopt", "rsa_padding_mode:oaep",
+             "-pkeyopt", "rsa_oaep_md:" + digest, "-pkeyopt", "rsa_mgf1_md:" + digest])
+
+    # SoftHSM'in bazı sürümleri (ör. 2.5) OAEP'te yalnızca SHA-1 kabul eder. Önce köprüyü
+    # aradan çıkarıp token'ın kendisine SHA-256'lı OAEP soruluyor; desteklemiyorsa köprünün
+    # OAEP şifre çözmesi bu ortamda doğrulanamaz ve bu kısım atlanır.
+    oaep_encrypt("sha256", secrets.token_bytes(32))
+    probe = subprocess.run([str(x) for x in common + ["--decrypt", "--mechanism", "RSA-PKCS-OAEP", "--hash-algorithm", "SHA256",
+                                                      "--mgf", "MGF1-SHA256", "--id", decrypt_id, "--input-file", root / "cipher",
+                                                      "--output-file", root / "probe"]],
+                           capture_output=True, text=True, env=env, timeout=60)
+    oaep_supported = probe.returncode == 0
+    decrypted = 0
+    if oaep_supported:
+        for digest in ("sha256", "sha384", "sha512"):
+            plain = secrets.token_bytes(32)
+            oaep_encrypt(digest, plain)
+            decrypt = [cli, "decrypt", module, "bridge-test", "oaep-decrypt", digest.upper(), root / "cipher", root / "decrypted"]
+            run(decrypt, input=pin + "\n")
+            assert (root / "decrypted").read_bytes() == plain, digest
+            decrypted += 1
+        # Yanlış özet ve bozulmuş şifreli metin reddedilmeli.
+        run(decrypt[:5] + ["SHA256"] + decrypt[6:], input=pin + "\n", success=False)
+        cipher = bytearray((root / "cipher").read_bytes()); cipher[-1] ^= 1
+        (root / "cipher").write_bytes(bytes(cipher))
+        run(decrypt, input=pin + "\n", success=False)
+    # İmza anahtarıyla çözme her durumda reddedilmeli (köprünün kendi rol kontrolü, token'a gitmez).
+    run([cli, "decrypt", module, "bridge-test", "oaep-sign", "SHA256", root / "cipher", root / "decrypted"],
+        input=pin + "\n", success=False)
+    for label in ("oaep-decrypt", "oaep-sign"):
+        run([cli, "delete", module, "bridge-test", label], input=pin + "\n")
+
     (root / "hash").write_bytes(hashlib.sha256(message).digest())
     base = [cli, "sign", module, "bridge-test", "01", "SHA256", "PKCS1", "0", root / "hash", root / "sig"]
     run(base, input=secrets.token_hex(12) + "\n", success=False)
@@ -182,3 +221,8 @@ with tempfile.TemporaryDirectory(prefix="bridge-test-") as directory:
     print("keys opened by unique label and by hex ID ahead of a matching label; duplicate and unknown names refused; "
           + ("decrypt-only key refused for signing" if role_checked else "decrypt-only role check skipped (pkcs11-tool left CKA_VERIFY set)"))
     print(f"{generated} keys generated in the token by the bridge, used by name and deleted; duplicate names and EC decryption refused")
+    if oaep_supported:
+        print(f"{decrypted} RSA-OAEP ciphertexts from OpenSSL decrypted in the token; wrong digest, tampering and signing-only key refused")
+    else:
+        print("RSA-OAEP decryption SKIPPED: this token rejects OAEP with SHA-256 (e.g. SoftHSM 2.5 accepts SHA-1 only); "
+              "signing-only key refused")

@@ -33,8 +33,17 @@ CKA_SENSITIVE=TRUE and a single role (signing, or decryption for RSA). Export po
 with CKA_WRAP_WITH_TRUSTED=TRUE; plaintext export flags are refused. NCryptDeleteKey
 destroys the private and public objects. Both need a read/write session and login.
 
-Not supported: key import, private-key export, encryption,
-decryption, key agreement, context-specific authentication (CKA_ALWAYS_AUTHENTICATE),
+RSA-OAEP decryption (NCryptDecrypt) runs in the token with CKM_RSA_PKCS_OAEP:
+SHA-256/384/512 with MGF1 of the same digest and no label, only for keys with the
+decryption role (public CKA_ENCRYPT, private CKA_DECRYPT). NCryptEncrypt uses only the
+public key (BCrypt) and is limited to the same keys. A size query reports the largest
+possible plaintext without contacting the token. SoftHSM 2.5 (the current Windows
+build) accepts CKM_RSA_PKCS_OAEP only with SHA-1, so OAEP decryption cannot be verified
+with it: the mechanism matrix and the SoftHSM test probe the token first and report the
+OAEP rows as skipped instead of failed. Verify OAEP on a module that supports SHA-2 OAEP.
+
+Not supported: key import, private-key export, PKCS#1 v1.5 and raw RSA
+decryption, labeled OAEP, key agreement, context-specific authentication (CKA_ALWAYS_AUTHENTICATE),
 protected authentication paths, automatic token insertion/reconnect or provider
 change notifications. Unsupported operations fail explicitly; there is no private
 key software fallback. A module's advertised capability is still subject to the
