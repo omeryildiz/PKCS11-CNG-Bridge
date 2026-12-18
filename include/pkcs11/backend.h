@@ -46,4 +46,8 @@ class Backend {
 };
 std::string hex(const Bytes&);
 Bytes unhex(std::string_view);
+// CKM_ECDSA input: the leftmost ceil(bits/8) bytes of a digest longer than the
+// curve order (FIPS 186-4 6.4). Some modules reject longer input instead of
+// truncating it themselves.
+Bytes ecdsa_input(const Bytes& hash, unsigned curve_bits);
 } // namespace pkcs11

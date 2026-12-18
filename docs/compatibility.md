@@ -17,7 +17,7 @@ official Windows SDK headers and official CPDK `ncrypt_provider.h` and
 is used. These Windows targets have NOT been compiled or executed in the current
 Linux environment. Windows CI/build and runtime acceptance remain required.
 
-Implemented scope: existing RSA (2048–16384 bits) and ECDSA (P-256/P-384/P-521)
+Implemented scope: existing RSA (2048–4096 bits) and ECDSA (P-256/P-384/P-521)
 keys, SHA-256/384/512 digest signing, public export, public signature verification,
 key enumeration and certificate association. Matching public and private objects
 must have a unique, nonempty CKA_ID. Public objects must be visible before login.

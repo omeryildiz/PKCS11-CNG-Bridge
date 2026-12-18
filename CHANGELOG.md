@@ -12,3 +12,7 @@
 - Added official-header Windows KSP, registration/install tools and certificate association.
 - Added Windows ABI/CNG/.NET acceptance tools and pinned official-header CI setup.
 - Documented actual Linux evidence, pending Windows verification and usage in Turkish/English.
+- Limited RSA keys to 2048–4096 bits; key enumeration now skips unsupported keys
+  instead of failing as a whole.
+- ECDSA digests longer than the curve order are truncated by the bridge before
+  `C_Sign`, for modules that reject longer input; added a strict test module.

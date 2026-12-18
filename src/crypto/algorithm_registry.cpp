@@ -53,7 +53,7 @@ class RsaHandler final : public AlgorithmHandler {
     return result;
   }
   bool accepts(const KeyDescription& key, const SignRequest& request) const noexcept override {
-    return request.algorithm == "RSA" && key.type == KeyType::Rsa && key.can_sign && key.bits >= 2048 && key.bits <= 16384 &&
+    return request.algorithm == "RSA" && key.type == KeyType::Rsa && key.can_sign && key.bits >= 2048 && key.bits <= 4096 &&
       (request.padding == "PKCS1" || request.padding == "PSS") &&
       (request.digest == "SHA256" || request.digest == "SHA384" || request.digest == "SHA512");
   }
