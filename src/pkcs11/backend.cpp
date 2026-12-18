@@ -94,10 +94,13 @@ void Backend::login(std::string_view pin) {
       reinterpret_cast<CK_UTF8CHAR_PTR>(const_cast<char*>(pin.data())), length(pin.size()));
   if (rv != CKR_USER_ALREADY_LOGGED_IN) check(rv, "C_Login");
 }
-std::vector<CK_OBJECT_HANDLE> Backend::find(CK_OBJECT_CLASS cls, const Bytes* id) {
-  CK_ATTRIBUTE attrs[] = {{CKA_CLASS, &cls, sizeof cls},
-    {CKA_ID, id ? const_cast<unsigned char*>(id->data()) : nullptr, id ? length(id->size()) : 0}};
-  check(module_->f->C_FindObjectsInit(session_, attrs, id ? 2 : 1), "C_FindObjectsInit");
+std::vector<CK_OBJECT_HANDLE> Backend::find(CK_OBJECT_CLASS cls, const Bytes* id, const std::string* label) {
+  CK_ATTRIBUTE attrs[3] = {{CKA_CLASS, &cls, sizeof cls}};
+  CK_ULONG count = 1;
+  if (id) attrs[count++] = {CKA_ID, const_cast<unsigned char*>(id->data()), length(id->size())};
+  // Etiketle arama: CKA_LABEL birebir (bayt bayt) eşleşmeli.
+  if (label) attrs[count++] = {CKA_LABEL, const_cast<char*>(label->data()), length(label->size())};
+  check(module_->f->C_FindObjectsInit(session_, attrs, count), "C_FindObjectsInit");
   std::vector<CK_OBJECT_HANDLE> out;
   try {
     CK_OBJECT_HANDLE batch[32]; CK_ULONG n = 0;
@@ -119,6 +122,15 @@ Bytes Backend::attribute(CK_OBJECT_HANDLE object, CK_ATTRIBUTE_TYPE type) {
   check(module_->f->C_GetAttributeValue(session_, object, &a, 1), "C_GetAttributeValue");
   if (a.ulValueLen > b.size()) throw Error(CKR_ATTRIBUTE_VALUE_INVALID, "attribute grew");
   b.resize(a.ulValueLen); return b;
+}
+// CK_BBOOL özniteliği okur. Modül özniteliği hiç tanımıyorsa `missing` döner.
+bool Backend::flag(CK_OBJECT_HANDLE object, CK_ATTRIBUTE_TYPE type, bool missing) {
+  CK_BBOOL value = CK_FALSE; CK_ATTRIBUTE a{type, &value, sizeof value};
+  const auto rv = module_->f->C_GetAttributeValue(session_, object, &a, 1);
+  if (rv == CKR_ATTRIBUTE_TYPE_INVALID) return missing;
+  check(rv, "C_GetAttributeValue(flag)");
+  if (a.ulValueLen != sizeof value) throw Error(CKR_ATTRIBUTE_VALUE_INVALID, "boolean attribute");
+  return value == CK_TRUE;
 }
 Key Backend::describe(CK_OBJECT_HANDLE object) {
   Key k; k.id = attribute(object, CKA_ID);
@@ -146,6 +158,11 @@ Key Backend::describe(CK_OBJECT_HANDLE object) {
       throw Error(CKR_ATTRIBUTE_VALUE_INVALID, "DER EC point");
     k.ec_point.assign(der.begin() + static_cast<std::ptrdiff_t>(prefix), der.end());
   } else throw Error(CKR_KEY_TYPE_INCONSISTENT, "key type");
+  // CKA_VERIFY tanımlı değilse imza varsayılır: eski davranış böyleydi ve
+  // asıl karar zaten özel nesnedeki CKA_SIGN ile verilir. Şifre çözme ise
+  // yalnızca açıkça CKA_ENCRYPT=TRUE olan RSA anahtarlarında kabul edilir.
+  k.can_sign = flag(object, CKA_VERIFY, true);
+  k.can_decrypt = k.type == CKK_RSA && flag(object, CKA_ENCRYPT, false);
   return k;
 }
 std::vector<Key> Backend::keys() {
@@ -172,6 +189,22 @@ Key Backend::key(const Bytes& id) {
   if (objects.size() != 1) throw Error(CKR_KEY_HANDLE_INVALID, "public key id missing or ambiguous");
   return describe(objects.front());
 }
+Key Backend::open(const std::string& name) {
+  if (name.empty() || name.find('\0') != std::string::npos) throw Error(CKR_ARGUMENTS_BAD, "key name");
+  // Ad geçerli bir hex ise önce CKA_ID olarak denenir; böylece "01" gibi
+  // mevcut adlar, aynı yazılışta bir etiket olsa bile eskisi gibi çalışır.
+  Bytes id;
+  try { id = unhex(name); } catch (const std::invalid_argument&) {}
+  std::lock_guard<std::mutex> lock(module_->mutex);
+  if (!id.empty()) {
+    const auto objects = find(CKO_PUBLIC_KEY, &id);
+    if (objects.size() > 1) throw Error(CKR_KEY_HANDLE_INVALID, "public key id ambiguous");
+    if (objects.size() == 1) return describe(objects.front());
+  }
+  const auto objects = find(CKO_PUBLIC_KEY, nullptr, &name);
+  if (objects.size() != 1) throw Error(CKR_KEY_HANDLE_INVALID, "public key name missing or ambiguous");
+  return describe(objects.front());
+}
 Bytes Backend::certificate(const Bytes& id) {
   std::lock_guard<std::mutex> lock(module_->mutex);
   const auto objects = find(CKO_CERTIFICATE, &id);
@@ -181,6 +214,8 @@ Bytes Backend::certificate(const Bytes& id) {
 std::size_t Key::signature_size() const { return type == CKK_RSA ? (bits + 7) / 8 : 2 * ((bits + 7) / 8); }
 Bytes Backend::sign(const Key& key, std::string_view digest, std::string_view padding,
                     unsigned salt, const Bytes& hash) {
+  // İmza rolü olmayan anahtar, token'a gitmeden ve PIN istenmeden reddedilir.
+  if (!key.can_sign) throw Error(CKR_KEY_FUNCTION_NOT_PERMITTED, "key role does not allow signing");
   std::lock_guard<std::mutex> lock(module_->mutex);
   CK_MECHANISM_TYPE hash_alg; CK_RSA_PKCS_MGF_TYPE mgf; Bytes prefix; std::size_t hash_size;
   if (digest == "SHA256") { hash_alg = CKM_SHA256; mgf = CKG_MGF1_SHA256; hash_size = 32; prefix = unhex("3031300d060960864801650304020105000420"); }

@@ -119,9 +119,14 @@ SECURITY_STATUS WINAPI open_provider(NCRYPT_PROV_HANDLE* out, LPCWSTR name, DWOR
 SECURITY_STATUS WINAPI open_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE* out, LPCWSTR name, DWORD spec, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
     flags(f, NCRYPT_SILENT_FLAG | NCRYPT_MACHINE_KEY_FLAG);
-    if (!out || !name || (spec && spec != AT_SIGNATURE)) return NTE_INVALID_PARAMETER; *out = 0;
-    auto owner = provider(p); const auto value = owner->backend->key(pkcs11::unhex(bridge::utf8(name)));
-    const auto h = handle(); keys.emplace(h, Key{owner, value, bridge::wide(pkcs11::hex(value.id))}); *out = h; return ERROR_SUCCESS;
+    if (!out || !name || (spec && spec != AT_SIGNATURE && spec != AT_KEYEXCHANGE)) return NTE_INVALID_PARAMETER; *out = 0;
+    auto owner = provider(p); const auto requested = bridge::utf8(name); const auto value = owner->backend->open(requested);
+    // Eski tür anahtar tipi istenmişse anahtarın rolüyle uyuşmalı.
+    if ((spec == AT_SIGNATURE && !value.can_sign) || (spec == AT_KEYEXCHANGE && !value.can_decrypt)) return NTE_BAD_KEYSET;
+    // Anahtarın adı, onu yeniden açacak ad olmalı: etiketle bulunduysa etiket,
+    // ID ile bulunduysa küçük harfli hex CKA_ID (eski davranış).
+    const auto stored = value.label == requested ? std::wstring(name) : bridge::wide(pkcs11::hex(value.id));
+    const auto h = handle(); keys.emplace(h, Key{owner, value, stored}); *out = h; return ERROR_SUCCESS;
   });
 }
 SECURITY_STATUS WINAPI free_provider(NCRYPT_PROV_HANDLE p) {
@@ -160,7 +165,9 @@ SECURITY_STATUS WINAPI get_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, LPCWST
     if (equal(property, NCRYPT_LENGTH_PROPERTY)) value = k.value.bits;
     else if (equal(property, NCRYPT_BLOCK_LENGTH_PROPERTY)) value = static_cast<DWORD>((k.value.bits + 7) / 8);
     else if (equal(property, NCRYPT_SIGNATURE_LENGTH_PROPERTY)) value = static_cast<DWORD>(k.value.signature_size());
-    else if (equal(property, NCRYPT_KEY_USAGE_PROPERTY)) value = NCRYPT_ALLOW_SIGNING_FLAG;
+    // Sabit "imza" yerine anahtarın gerçek rolü bildirilir.
+    else if (equal(property, NCRYPT_KEY_USAGE_PROPERTY))
+      value = (k.value.can_sign ? NCRYPT_ALLOW_SIGNING_FLAG : 0u) | (k.value.can_decrypt ? NCRYPT_ALLOW_DECRYPT_FLAG : 0u);
     else if (equal(property, NCRYPT_EXPORT_POLICY_PROPERTY)) value = 0;
     else if (equal(property, NCRYPT_KEY_TYPE_PROPERTY)) value = NCRYPT_MACHINE_KEY_FLAG;
     else return NTE_NOT_SUPPORTED;
@@ -199,7 +206,7 @@ SECURITY_STATUS WINAPI enum_keys(NCRYPT_PROV_HANDLE p, LPCWSTR scope, NCryptKeyN
     auto result = reinterpret_cast<NCryptKeyName*>(bytes); auto text = reinterpret_cast<wchar_t*>(bytes + sizeof(NCryptKeyName));
     result->pszName = text; std::memcpy(text, name.c_str(), (name.size() + 1) * sizeof(wchar_t)); text += name.size() + 1;
     result->pszAlgid = text; std::memcpy(text, alg.c_str(), (alg.size() + 1) * sizeof(wchar_t));
-    result->dwLegacyKeySpec = AT_SIGNATURE; result->dwFlags = NCRYPT_MACHINE_KEY_FLAG; ++e.next; *out = result; return ERROR_SUCCESS;
+    result->dwLegacyKeySpec = k.can_sign ? AT_SIGNATURE : AT_KEYEXCHANGE; result->dwFlags = NCRYPT_MACHINE_KEY_FLAG; ++e.next; *out = result; return ERROR_SUCCESS;
   });
 }
 SECURITY_STATUS WINAPI enum_algorithms(NCRYPT_PROV_HANDLE p, DWORD operations, DWORD* count, NCryptAlgorithmName** out, DWORD f) {
@@ -207,7 +214,8 @@ SECURITY_STATUS WINAPI enum_algorithms(NCRYPT_PROV_HANDLE p, DWORD operations, D
     flags(f); provider(p); if (!count || !out) return NTE_INVALID_PARAMETER; *count = 0; *out = nullptr;
     if (operations && !(operations & NCRYPT_SIGNATURE_OPERATION)) return ERROR_SUCCESS;
     const auto available = provider(p)->backend->keys(); std::set<std::wstring> names;
-    for (const auto& k : available) names.insert(algorithm(k));
+    // Yalnızca imza atabilen anahtarların algoritmaları imza algoritması sayılır.
+    for (const auto& k : available) if (k.can_sign) names.insert(algorithm(k));
     if (names.empty()) return ERROR_SUCCESS;
     std::size_t size = names.size() * sizeof(NCryptAlgorithmName);
     for (const auto& name : names) size += (name.size() + 1) * sizeof(wchar_t);
@@ -223,7 +231,7 @@ SECURITY_STATUS WINAPI enum_algorithms(NCRYPT_PROV_HANDLE p, DWORD operations, D
 SECURITY_STATUS WINAPI is_supported(NCRYPT_PROV_HANDLE p, LPCWSTR name, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
     flags(f); if (!name) return NTE_INVALID_PARAMETER;
-    for (const auto& k : provider(p)->backend->keys()) if (equal(name, algorithm(k))) return ERROR_SUCCESS;
+    for (const auto& k : provider(p)->backend->keys()) if (k.can_sign && equal(name, algorithm(k))) return ERROR_SUCCESS;
     return NTE_NOT_SUPPORTED;
   });
 }
@@ -278,6 +286,8 @@ SECURITY_STATUS WINAPI sign_hash(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, void
     PBYTE signature, DWORD capacity, DWORD* result, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
     auto& k = key(p, h); if (!hash || !result) return NTE_INVALID_PARAMETER;
+    // İmza rolü olmayan anahtar, boyut sorgusunda bile PIN istenmeden reddedilir.
+    if (!k.value.can_sign) return NTE_PERM;
     const auto options = parameters(k.value, info, size, f); *result = static_cast<DWORD>(k.value.signature_size());
     // Size and insufficient-buffer queries never log in or consume a token operation.
     if (!signature) return ERROR_SUCCESS; if (capacity < *result) return NTE_BUFFER_TOO_SMALL;

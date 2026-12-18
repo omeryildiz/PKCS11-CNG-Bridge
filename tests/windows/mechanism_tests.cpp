@@ -610,6 +610,69 @@ void role_tests() {
            vacuous(supports_encrypt, "şifreleme");
   });
 }
+// Adım 2: anahtarı adıyla (CKA_LABEL) açma ve anahtarın gerçek rolünü bildirme.
+std::wstring key_name(NCRYPT_KEY_HANDLE k) {
+  wchar_t text[512]{}; DWORD n = 0;
+  require_ok(NCryptGetProperty(k, NCRYPT_NAME_PROPERTY, reinterpret_cast<PBYTE>(text), sizeof text, &n, NCRYPT_SILENT_FLAG), "NCRYPT_NAME_PROPERTY");
+  return text;
+}
+DWORD key_usage(NCRYPT_KEY_HANDLE k) {
+  DWORD value = 0, n = 0;
+  require_ok(NCryptGetProperty(k, NCRYPT_KEY_USAGE_PROPERTY, reinterpret_cast<PBYTE>(&value), sizeof value, &n, NCRYPT_SILENT_FLAG), "NCRYPT_KEY_USAGE_PROPERTY");
+  return value;
+}
+void name_tests() {
+  const std::string group = "Ad ve rol";
+  run(group, "Etiketle açma ve imza (P-256, mt-p256-sign)", [&] {
+    const auto& s = ec_sign[0]; need(s);
+    NKey by_label; open_required(bridge::wide(s.label), by_label);
+    const auto reported = key_name(by_label.h);
+    require(reported == bridge::wide(s.label), "NCRYPT_NAME_PROPERTY etiketi değil: " + bridge::utf8(reported));
+    NKey by_id; open_required(s.name, by_id);
+    const auto blob = export_public(by_id.h);
+    require(export_public(by_label.h) == blob, "etiketle açılan anahtar ID ile açılanla aynı değil");
+    return "ID ile açılanla aynı anahtar; " + sign_and_verify(by_label.h, s.type, s.bits, blob);
+  });
+  run(group, "ID ile açılan anahtarın adı küçük harfli hex CKA_ID kalır (A1)", [&] {
+    need(rsa_sign[0]);
+    NKey k; open_required(L"A1", k);
+    const auto reported = key_name(k.h);
+    require(reported == L"a1", "ad 'a1' değil: " + bridge::utf8(reported));
+    return std::string("ad: a1");
+  });
+  run(group, "Aynı etiketli iki anahtar: etiketle açma reddedilmeli", [&] {
+    Sweep sweep(*token);
+    const auto label = "mt-dup-" + pkcs11::hex(random_bytes(4));
+    for (int i = 0; i < 2; ++i) {
+      Bytes id = {0xdd}; const auto tail = random_bytes(3); id.insert(id.end(), tail.begin(), tail.end());
+      token->generate_pair(id, label, CKK_EC, 256, Role::Sign, false);
+    }
+    NKey k; return refused(open_key(bridge::wide(label), k), "belirsiz etiketle açma");
+  });
+  run(group, "Bulunmayan ad: NTE_BAD_KEYSET", [&] {
+    NKey k; const auto status = open_key(bridge::wide("mt-yok-" + pkcs11::hex(random_bytes(4))), k);
+    require(status == static_cast<SECURITY_STATUS>(NTE_BAD_KEYSET), "beklenen NTE_BAD_KEYSET, gelen " + code(status));
+    return "ret: " + code(status);
+  });
+  run(group, "NCRYPT_KEY_USAGE_PROPERTY: imza anahtarı (a1) yalnızca imza", [&] {
+    need(rsa_sign[0]); NKey k; open_required(rsa_sign[0].name, k);
+    const auto usage = key_usage(k.h);
+    require(usage == NCRYPT_ALLOW_SIGNING_FLAG, "beklenen NCRYPT_ALLOW_SIGNING_FLAG, gelen " + code(static_cast<long>(usage)));
+    return std::string("NCRYPT_ALLOW_SIGNING_FLAG");
+  });
+  run(group, "NCRYPT_KEY_USAGE_PROPERTY: şifre çözme anahtarı (c1) yalnızca şifre çözme", [&] {
+    need(rsa_decrypt[0]); NKey k; open_required(rsa_decrypt[0].name, k);
+    const auto usage = key_usage(k.h);
+    require(usage == NCRYPT_ALLOW_DECRYPT_FLAG, "beklenen NCRYPT_ALLOW_DECRYPT_FLAG, gelen " + code(static_cast<long>(usage)));
+    return std::string("NCRYPT_ALLOW_DECRYPT_FLAG");
+  });
+  run(group, "Şifre çözme anahtarı (c1) imza boyut sorgusunda reddedilmeli (PIN'den önce)", [&] {
+    need(rsa_decrypt[0]); NKey k; open_required(rsa_decrypt[0].name, k);
+    Padding pad = pkcs1(BCRYPT_SHA256_ALGORITHM); const auto hash = random_bytes(32); DWORD n = 0;
+    return refused(NCryptSignHash(k.h, pad.info(), const_cast<PBYTE>(hash.data()), static_cast<DWORD>(hash.size()), nullptr, 0, &n,
+                                  pad.ncrypt_flags() | NCRYPT_SILENT_FLAG), "boyut sorgusu");
+  });
+}
 void generation_tests() {
   struct Case { const wchar_t* alg; CK_KEY_TYPE type; unsigned bits; Role role; };
   const Case cases[] = {
@@ -951,6 +1014,7 @@ int tests(Token& t, const std::string& module_path, const std::string& label, co
   public_export_tests();
   oaep_tests();
   role_tests();
+  name_tests();
   generation_tests();
   import_tests();
   delete_tests();

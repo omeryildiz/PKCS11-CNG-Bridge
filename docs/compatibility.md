@@ -21,6 +21,8 @@ Implemented scope: existing RSA (2048–4096 bits) and ECDSA (P-256/P-384/P-521)
 keys, SHA-256/384/512 digest signing, public export, public signature verification,
 key enumeration and certificate association. Matching public and private objects
 must have a unique, nonempty CKA_ID. Public objects must be visible before login.
+Keys can also be opened by a unique CKA_LABEL. The public object's CKA_VERIFY and
+CKA_ENCRYPT define the reported key usage.
 One module and one uniquely labeled token are configured per process.
 
 Not supported: key generation/import/deletion, private-key export, encryption,

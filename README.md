@@ -37,7 +37,8 @@ openssl dgst -sha256 -binary document.txt > digest.bin
 ./build/bridge-cli sign /absolute/path/vendor-pkcs11.so 'Token Label' 01 SHA256 PKCS1 0 digest.bin signature.bin
 ```
 
-The key name is the hex CKA_ID, not its label. The CLI prompts for a PIN with
+The key name is the hex CKA_ID; if no key has that ID, a unique CKA_LABEL is
+accepted instead (duplicate labels are refused). The CLI prompts for a PIN with
 terminal echo disabled. Public/private objects must share a unique nonempty ID;
 public objects must be visible before login. For RSA-PSS use `PSS 32` with
 SHA-256; for ECDSA use `ECDSA 0`. ECDSA output is fixed-width `r || s`, not DER.
@@ -58,7 +59,9 @@ no SDK/vendor files are committed.
 .\build\bridge-cng-test.exe 01
 ```
 
-The provider is `PKCS11 CNG Bridge`. Key names are hex CKA_ID values.
+The provider is `PKCS11 CNG Bridge`. Key names are hex CKA_ID values, or a
+unique CKA_LABEL when no key has that ID. `NCRYPT_KEY_USAGE_PROPERTY` reports
+the role of the public object (CKA_VERIFY: signing, CKA_ENCRYPT: decryption).
 Configuration is administrator-owned HKLM registry data, with no PIN stored.
 `NCRYPT_PIN_PROPERTY` performs immediate token login; nonsilent signing can
 prompt interactively. Silent callers must arrange login first.

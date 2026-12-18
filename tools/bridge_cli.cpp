@@ -52,13 +52,14 @@ void write(const char* path, const pkcs11::Bytes& bytes) {
 }
 int main(int argc, char** argv) {
   try {
-    if (argc < 4) throw std::invalid_argument("usage: bridge-cli list MODULE TOKEN | sign MODULE TOKEN ID SHA256|SHA384|SHA512 PKCS1|PSS|ECDSA SALT DIGEST_FILE SIGNATURE_FILE | certificate MODULE TOKEN ID DER_FILE");
+    if (argc < 4) throw std::invalid_argument("usage: bridge-cli list MODULE TOKEN | sign MODULE TOKEN ID|LABEL SHA256|SHA384|SHA512 PKCS1|PSS|ECDSA SALT DIGEST_FILE SIGNATURE_FILE | certificate MODULE TOKEN ID DER_FILE");
     pkcs11::Backend backend(argv[2], argv[3]);
     const std::string command(argv[1]);
     if (command == "list" && argc == 4) {
       for (const auto& k : backend.keys()) std::cout << pkcs11::hex(k.id) << '\t' << (k.type == CKK_RSA ? "RSA" : "ECDSA") << '\t' << k.bits << '\t' << k.label << '\n';
     } else if (command == "sign" && argc == 10) {
-      const auto key = backend.key(pkcs11::unhex(argv[4]));
+      // Anahtar hex CKA_ID ya da benzersiz CKA_LABEL ile verilebilir.
+      const auto key = backend.open(argv[4]);
       const auto hash = read(argv[8]);
       std::size_t end = 0; const auto salt = std::stoul(argv[7], &end);
       if (end != std::string(argv[7]).size() || salt > std::numeric_limits<unsigned>::max()) throw std::invalid_argument("invalid salt length");

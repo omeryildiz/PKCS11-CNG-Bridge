@@ -16,3 +16,7 @@
   instead of failing as a whole.
 - ECDSA digests longer than the curve order are truncated by the bridge before
   `C_Sign`, for modules that reject longer input; added a strict test module.
+- Keys can be opened by a unique CKA_LABEL when no key has the name as its hex
+  CKA_ID; duplicate labels are refused. `NCRYPT_KEY_USAGE_PROPERTY`, the legacy key
+  spec and the signature algorithm list follow the public object's role, and keys
+  without the signing role are refused before any PIN prompt.

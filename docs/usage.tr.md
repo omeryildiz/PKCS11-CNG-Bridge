@@ -137,7 +137,7 @@ CNG çağrı sırası:
 
 ```text
 NCryptOpenStorageProvider("PKCS11 CNG Bridge")
-NCryptOpenKey(hex CKA_ID, NCRYPT_MACHINE_KEY_FLAG)
+NCryptOpenKey(hex CKA_ID veya benzersiz CKA_LABEL, NCRYPT_MACHINE_KEY_FLAG)
 [isteğe bağlı] NCryptSetProperty(NCRYPT_PIN_PROPERTY, UTF-16 PIN + sonlandırıcı)
 NCryptSignHash(..., önce boyut sorgusu, sonra çıktı buffer'ı)
 NCryptFreeObject(key)
@@ -209,7 +209,8 @@ yeniden başlatın; bridge modül nesnelerini proses ömrü boyunca paylaşır.
 |---|---|
 | Modül yüklenemiyor | Mutlak yol, dosya/bağımlılıklar, x64 mimari, erişim izinleri |
 | Token yok veya etiket belirsiz | Tam etiket, token bağlantısı, aynı etiketli ikinci token |
-| Anahtar bulunamadı | Hex CKA_ID, eşleşen açık/özel nesneler, görünür açık anahtar |
+| Anahtar bulunamadı | Hex CKA_ID veya etiket, aynı etiketli ikinci anahtar, eşleşen açık/özel nesneler, görünür açık anahtar |
+| İmzada `NTE_PERM` | Açık anahtarda `CKA_VERIFY`, özel anahtarda `CKA_SIGN` TRUE olmalı (yalnızca şifre çözme anahtarı imza atamaz) |
 | `NTE_SILENT_CONTEXT` | Aynı proseste önce PIN property'siyle login |
 | `SCARD_W_WRONG_CHV` / `SCARD_W_CHV_BLOCKED` | Yanlış/kilitli PIN; otomatik yeniden denemeyin |
 | `NTE_NOT_SUPPORTED` | Mekanizma, eğri, always-authenticate veya kapsam dışı işlem |

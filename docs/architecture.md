@@ -14,7 +14,9 @@ Modules remain loaded until process exit; only initialization owned by the bridg
 is finalized. External code must not independently finalize a module while it
 is in use by the bridge.
 
-Keys are addressed by CKA_ID. Public objects provide RSA modulus/exponent or DER
+Keys are addressed by CKA_ID, or by a unique CKA_LABEL when no key has the
+requested name as its hex ID. The key role comes from the public object (CKA_VERIFY,
+CKA_ENCRYPT); a key without the signing role is refused before login. Public objects provide RSA modulus/exponent or DER
 EC parameters/point. Private handles are resolved in the signing session, with
 type and CKA_SIGN checked before C_SignInit/C_Sign. RSA PKCS#1 v1.5 signing builds
 DigestInfo for CKM_RSA_PKCS; PSS passes typed CK_RSA_PKCS_PSS_PARAMS with matching
