@@ -3,8 +3,10 @@
 ## 1. Ön koşullar ve kapsam
 
 Bu sürüm mevcut RSA (2048–4096 bit) ve ECDSA (P-256/P-384/P-521) anahtarlarıyla
-imzalama içindir. Anahtarları üreticinin aracıyla veya test ortamında SoftHSM ile
-önceden oluşturun. Bridge anahtar üretmez, ithal etmez ve özel anahtar dışa aktarmaz.
+imzalama içindir. Anahtarlar üreticinin aracıyla, test ortamında SoftHSM ile ya da
+CNG üzerinden (`NCryptCreatePersistedKey` + `NCryptFinalizeKey`) token'da üretilebilir
+ve `NCryptDeleteKey` ile silinebilir. Bridge anahtar ithal etmez ve özel anahtar dışa
+aktarmaz.
 
 Açık ve özel anahtar nesneleri aynı, boş olmayan `CKA_ID` değerine sahip olmalıdır.
 Aynı ID'ye sahip birden fazla açık/özel anahtar belirsizdir ve reddedilir. Açık

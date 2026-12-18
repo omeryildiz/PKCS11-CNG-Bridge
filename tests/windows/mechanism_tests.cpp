@@ -703,6 +703,46 @@ void generation_tests() {
       return detail + "; OAEP ile şifre çözme çalıştı";
     });
   }
+  // Adım 3: üretilen anahtarın adıyla geri açılması ve üretim ayarlarının sınırları.
+  const std::string group = "Üretme ayarları";
+  run(group, "Üretilen anahtar adıyla yeniden açılır; aynı adla ikinci üretim NTE_EXISTS (P-256)", [&] {
+    Sweep sweep(*token); const auto name = unique_name(L"mt-gen-");
+    NKey k; require_ok(generate(BCRYPT_ECDSA_P256_ALGORITHM, 0, contract::sign_usage, name, k), "anahtar üretme");
+    NKey again; open_required(name, again);
+    require(key_name(again.h) == name, "NCRYPT_NAME_PROPERTY üretimde verilen ad değil");
+    require(export_public(again.h) == export_public(k.h), "adıyla açılan anahtar üretilenle aynı değil");
+    NKey duplicate; const auto status = generate(BCRYPT_ECDSA_P256_ALGORITHM, 0, contract::sign_usage, name, duplicate);
+    require(status == static_cast<SECURITY_STATUS>(NTE_EXISTS), "ikinci üretim: beklenen NTE_EXISTS, gelen " + code(status));
+    return "adıyla açıldı; ikinci üretim: " + code(status);
+  });
+  // Bekleyen (henüz token'da olmayan) bir anahtara tek bir ayar uygular.
+  auto pending_setting = [&](LPCWSTR property, DWORD value) {
+    Sweep sweep(*token); NKey k;
+    require_ok(NCryptCreatePersistedKey(provider, &k.h, BCRYPT_RSA_ALGORITHM, unique_name(L"mt-gen-").c_str(), 0, NCRYPT_MACHINE_KEY_FLAG),
+               "NCryptCreatePersistedKey");
+    return NCryptSetProperty(k.h, property, reinterpret_cast<PBYTE>(&value), sizeof value, NCRYPT_SILENT_FLAG);
+  };
+  run(group, "Düz metin dışa aktarma politikası reddedilmeli", [&] {
+    return refused(pending_setting(NCRYPT_EXPORT_POLICY_PROPERTY, NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG),
+                   "NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG");
+  });
+  run(group, "İmza ve şifre çözme birlikte istenirse reddedilmeli (tek rol)", [&] {
+    return refused(pending_setting(NCRYPT_KEY_USAGE_PROPERTY, NCRYPT_ALLOW_SIGNING_FLAG | NCRYPT_ALLOW_DECRYPT_FLAG), "çift rol");
+  });
+  run(group, "Taşınabilir anahtar: CKA_EXTRACTABLE=TRUE ve CKA_WRAP_WITH_TRUSTED=TRUE (P-256)", [&] {
+    Sweep sweep(*token); NKey k;
+    require_ok(NCryptCreatePersistedKey(provider, &k.h, BCRYPT_ECDSA_P256_ALGORITHM, unique_name(L"mt-gen-").c_str(), 0, NCRYPT_MACHINE_KEY_FLAG),
+               "NCryptCreatePersistedKey");
+    DWORD policy = NCRYPT_ALLOW_EXPORT_FLAG;
+    require_ok(NCryptSetProperty(k.h, NCRYPT_EXPORT_POLICY_PROPERTY, reinterpret_cast<PBYTE>(&policy), sizeof policy, NCRYPT_SILENT_FLAG),
+               "NCRYPT_EXPORT_POLICY_PROPERTY");
+    require_ok(NCryptFinalizeKey(k.h, NCRYPT_SILENT_FLAG), "NCryptFinalizeKey");
+    const auto pair = pair_from(sweep.added());
+    auto detail = check_pair(pair, CKK_EC, 256, Role::Sign, false);
+    require(token->flag(pair.priv, CKA_EXTRACTABLE) == true, "CKA_EXTRACTABLE TRUE değil");
+    require(token->flag(pair.priv, CKA_WRAP_WITH_TRUSTED) == true, "CKA_WRAP_WITH_TRUSTED TRUE değil");
+    return detail + "; EXTRACTABLE ve WRAP_WITH_TRUSTED TRUE";
+  });
 }
 struct SoftKey {
   Bytes pkcs8, bcrypt_private, public_blob;

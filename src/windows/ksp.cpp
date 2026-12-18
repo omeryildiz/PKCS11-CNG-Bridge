@@ -9,13 +9,23 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <vector>
 
 namespace {
 using pkcs11::Bytes;
 struct Provider { std::shared_ptr<pkcs11::Backend> backend; };
-struct Key { std::shared_ptr<Provider> provider; pkcs11::Key value; std::wstring name; };
+// NCryptCreatePersistedKey ile istenip NCryptFinalizeKey ile token'da üretilecek
+// anahtarın ayarları. FinalizeKey'e kadar token'da hiçbir nesne oluşmaz.
+struct Pending {
+  CK_KEY_TYPE type = CKK_RSA;
+  std::wstring algorithm;
+  unsigned bits = 2048;
+  DWORD usage = NCRYPT_ALLOW_SIGNING_FLAG;  // varsayılan rol: imza
+  DWORD export_policy = 0;                  // varsayılan: dışarı taşınamaz
+};
+struct Key { std::shared_ptr<Provider> provider; pkcs11::Key value; std::wstring name; std::optional<Pending> pending; };
 struct Enumeration { NCRYPT_PROV_HANDLE provider; std::vector<pkcs11::Key> keys; std::size_t next = 0; };
 std::mutex handles_mutex;
 std::map<NCRYPT_PROV_HANDLE, std::shared_ptr<Provider>> providers;
@@ -35,6 +45,8 @@ SECURITY_STATUS status(CK_RV rv) {
     case CKR_KEY_FUNCTION_NOT_PERMITTED: return NTE_PERM;
     case CKR_MECHANISM_INVALID: case CKR_FUNCTION_NOT_SUPPORTED: case CKR_KEY_TYPE_INCONSISTENT: case CKR_DOMAIN_PARAMS_INVALID: return NTE_NOT_SUPPORTED;
     case CKR_DATA_LEN_RANGE: case CKR_KEY_SIZE_RANGE: return NTE_BAD_LEN;
+    case CKR_TEMPLATE_INCONSISTENT: return NTE_INVALID_PARAMETER;
+    case CKR_SESSION_READ_ONLY: case CKR_TOKEN_WRITE_PROTECTED: return NTE_PERM;
     default: return NTE_INTERNAL_ERROR;
   }
 }
@@ -54,6 +66,12 @@ Key& key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h) {
   const auto it = keys.find(h);
   if (it == keys.end() || it->second.provider != provider(p)) throw NTE_INVALID_HANDLE;
   return it->second;
+}
+// FinalizeKey çağrılmamış (henüz token'da olmayan) anahtarla imza/dışa aktarma yapılamaz.
+Key& ready(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h) {
+  auto& k = key(p, h);
+  if (k.pending) throw static_cast<SECURITY_STATUS>(NTE_BAD_KEY_STATE);
+  return k;
 }
 // Throwing Windows error codes is confined to these helpers and translated below.
 template<class F> SECURITY_STATUS call(F&& f) noexcept {
@@ -158,6 +176,18 @@ SECURITY_STATUS WINAPI get_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, LPCWST
   return call([&]() -> SECURITY_STATUS {
     flags(f); auto& k = key(p, h); if (!property) return NTE_INVALID_PARAMETER;
     if (equal(property, NCRYPT_NAME_PROPERTY) || equal(property, NCRYPT_UNIQUE_NAME_PROPERTY)) return text_output(k.name, out, cap, result);
+    // Bekleyen anahtar: yalnızca istenen ayarlar okunabilir.
+    if (k.pending) {
+      const auto& pending = *k.pending;
+      if (equal(property, NCRYPT_ALGORITHM_PROPERTY)) return text_output(pending.algorithm, out, cap, result);
+      if (equal(property, NCRYPT_ALGORITHM_GROUP_PROPERTY)) return text_output(pending.type == CKK_RSA ? NCRYPT_RSA_ALGORITHM_GROUP : NCRYPT_ECDSA_ALGORITHM_GROUP, out, cap, result);
+      DWORD number;
+      if (equal(property, NCRYPT_LENGTH_PROPERTY)) number = pending.bits;
+      else if (equal(property, NCRYPT_KEY_USAGE_PROPERTY)) number = pending.usage;
+      else if (equal(property, NCRYPT_EXPORT_POLICY_PROPERTY)) number = pending.export_policy;
+      else return NTE_BAD_KEY_STATE;
+      return output(&number, sizeof number, out, cap, result);
+    }
     if (equal(property, NCRYPT_ALGORITHM_PROPERTY)) return text_output(algorithm(k.value), out, cap, result);
     if (equal(property, NCRYPT_ALGORITHM_GROUP_PROPERTY)) return text_output(k.value.type == CKK_RSA ? NCRYPT_RSA_ALGORITHM_GROUP : NCRYPT_ECDSA_ALGORITHM_GROUP, out, cap, result);
     if (equal(property, NCRYPT_CERTIFICATE_PROPERTY)) { const auto der = k.provider->backend->certificate(k.value.id); return output(der.data(), der.size(), out, cap, result); }
@@ -188,8 +218,37 @@ SECURITY_STATUS login(Provider& p, LPCWSTR property, PBYTE input, DWORD size, DW
 SECURITY_STATUS WINAPI set_provider(NCRYPT_PROV_HANDLE p, LPCWSTR property, PBYTE input, DWORD size, DWORD f) {
   return call([&] { return login(*provider(p), property, input, size, f); });
 }
+// Bekleyen anahtarın ayarları (NCryptFinalizeKey'den önce).
+SECURITY_STATUS configure(Pending& pending, LPCWSTR property, PBYTE input, DWORD size, DWORD f) {
+  flags(f);
+  const bool length = equal(property, NCRYPT_LENGTH_PROPERTY), usage = equal(property, NCRYPT_KEY_USAGE_PROPERTY);
+  const bool policy = equal(property, NCRYPT_EXPORT_POLICY_PROPERTY);
+  if (!length && !usage && !policy) return NTE_NOT_SUPPORTED;
+  if (!input || size != sizeof(DWORD)) return NTE_INVALID_PARAMETER;
+  DWORD value; std::memcpy(&value, input, sizeof value);
+  if (length) {
+    // RSA: 2048/3072/4096. EC'de boyut eğriden gelir; yalnızca aynı değer kabul edilir.
+    const bool valid = pending.type == CKK_RSA ? value == 2048 || value == 3072 || value == 4096 : value == pending.bits;
+    if (!valid) return NTE_INVALID_PARAMETER;
+    pending.bits = value;
+  } else if (usage) {
+    // Tek rol: imza ya da (yalnızca RSA'da) şifre çözme. İkisi birden reddedilir.
+    if (value != NCRYPT_ALLOW_SIGNING_FLAG && !(value == NCRYPT_ALLOW_DECRYPT_FLAG && pending.type == CKK_RSA)) return NTE_INVALID_PARAMETER;
+    pending.usage = value;
+  } else {
+    // 0: dışarı taşınamaz. NCRYPT_ALLOW_EXPORT_FLAG: yalnızca güvenilir KEK ile sarılarak
+    // taşınabilir. Düz metin dışa aktarma bayrakları reddedilir.
+    if (value != 0 && value != NCRYPT_ALLOW_EXPORT_FLAG) return NTE_INVALID_PARAMETER;
+    pending.export_policy = value;
+  }
+  return ERROR_SUCCESS;
+}
 SECURITY_STATUS WINAPI set_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE k, LPCWSTR property, PBYTE input, DWORD size, DWORD f) {
-  return call([&] { return login(*key(p, k).provider, property, input, size, f); });
+  return call([&]() -> SECURITY_STATUS {
+    auto& target = key(p, k);
+    if (target.pending && !equal(property, NCRYPT_PIN_PROPERTY)) return configure(*target.pending, property, input, size, f);
+    return login(*target.provider, property, input, size, f);
+  });
 }
 SECURITY_STATUS WINAPI enum_keys(NCRYPT_PROV_HANDLE p, LPCWSTR scope, NCryptKeyName** out, PVOID* state, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
@@ -238,7 +297,7 @@ SECURITY_STATUS WINAPI is_supported(NCRYPT_PROV_HANDLE p, LPCWSTR name, DWORD f)
 SECURITY_STATUS WINAPI export_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, NCRYPT_KEY_HANDLE wrapping, LPCWSTR type,
     NCryptBufferDesc* parameters, PBYTE out, DWORD cap, DWORD* result, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
-    flags(f); const auto& k = key(p, h).value;
+    flags(f); const auto& k = ready(p, h).value;
     if (wrapping || parameters || !type) return NTE_INVALID_PARAMETER;
     if (!equal(type, BCRYPT_PUBLIC_KEY_BLOB) && !equal(type, k.type == CKK_RSA ? BCRYPT_RSAPUBLIC_BLOB : BCRYPT_ECCPUBLIC_BLOB)) return NTE_NOT_SUPPORTED;
     const auto blob = public_blob(k); return output(blob.data(), blob.size(), out, cap, result);
@@ -285,7 +344,7 @@ void prompt_login(Provider& p) {
 SECURITY_STATUS WINAPI sign_hash(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, void* info, PBYTE hash, DWORD size,
     PBYTE signature, DWORD capacity, DWORD* result, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
-    auto& k = key(p, h); if (!hash || !result) return NTE_INVALID_PARAMETER;
+    auto& k = ready(p, h); if (!hash || !result) return NTE_INVALID_PARAMETER;
     // İmza rolü olmayan anahtar, boyut sorgusunda bile PIN istenmeden reddedilir.
     if (!k.value.can_sign) return NTE_PERM;
     const auto options = parameters(k.value, info, size, f); *result = static_cast<DWORD>(k.value.signature_size());
@@ -304,7 +363,7 @@ SECURITY_STATUS WINAPI sign_hash(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, void
 }
 SECURITY_STATUS WINAPI verify_signature(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, void* info, PBYTE hash, DWORD size, PBYTE signature, DWORD signature_size, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
-    const auto& k = key(p, h).value; if (!hash || !signature) return NTE_INVALID_PARAMETER;
+    const auto& k = ready(p, h).value; if (!hash || !signature) return NTE_INVALID_PARAMETER;
     const auto options = parameters(k, info, size, f); const auto blob = public_blob(k);
     struct PublicKey { BCRYPT_ALG_HANDLE alg = nullptr; BCRYPT_KEY_HANDLE key = nullptr;
       ~PublicKey() { if (key) BCryptDestroyKey(key); if (alg) BCryptCloseAlgorithmProvider(alg, 0); } } public_key;
@@ -312,6 +371,70 @@ SECURITY_STATUS WINAPI verify_signature(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE 
     if (BCryptImportKeyPair(public_key.alg, nullptr, k.type == CKK_RSA ? BCRYPT_RSAPUBLIC_BLOB : BCRYPT_ECCPUBLIC_BLOB,
         &public_key.key, const_cast<PUCHAR>(blob.data()), static_cast<ULONG>(blob.size()), 0) < 0) return NTE_BAD_DATA;
     return BCryptVerifySignature(public_key.key, info, hash, size, signature, signature_size, options.bcrypt_flags) < 0 ? NTE_BAD_SIGNATURE : ERROR_SUCCESS;
+  });
+}
+// Adım 3: anahtar üretme. Bu çağrı token'a dokunmaz; yalnızca bekleyen bir anahtar
+// tanıtıcısı açar. Asıl üretim NCryptFinalizeKey'de yapılır.
+SECURITY_STATUS WINAPI create_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE* out, LPCWSTR alg, LPCWSTR name, DWORD spec, DWORD f) {
+  return call([&]() -> SECURITY_STATUS {
+    flags(f, NCRYPT_SILENT_FLAG | NCRYPT_MACHINE_KEY_FLAG);
+    if (!out || !alg) return NTE_INVALID_PARAMETER; *out = 0;
+    // Anahtar token'da kalıcı saklanır ve adıyla geri açılır: adsız (geçici) anahtar yok.
+    if (!name || !*name) return NTE_NOT_SUPPORTED;
+    Pending pending; pending.algorithm = alg;
+    if (equal(alg, BCRYPT_RSA_ALGORITHM)) { pending.type = CKK_RSA; pending.bits = 2048; }
+    else if (equal(alg, BCRYPT_ECDSA_P256_ALGORITHM)) { pending.type = CKK_EC; pending.bits = 256; }
+    else if (equal(alg, BCRYPT_ECDSA_P384_ALGORITHM)) { pending.type = CKK_EC; pending.bits = 384; }
+    else if (equal(alg, BCRYPT_ECDSA_P521_ALGORITHM)) { pending.type = CKK_EC; pending.bits = 521; }
+    else return NTE_NOT_SUPPORTED;  // DSA, DH, ECDH, AES, 3DES ve diğerleri kapsam dışı
+    // Eski tür anahtar tipi: AT_KEYEXCHANGE şifre çözme rolü demektir (yalnızca RSA).
+    if (spec == AT_KEYEXCHANGE) {
+      if (pending.type != CKK_RSA) return NTE_INVALID_PARAMETER;
+      pending.usage = NCRYPT_ALLOW_DECRYPT_FLAG;
+    } else if (spec && spec != AT_SIGNATURE) return NTE_INVALID_PARAMETER;
+    auto owner = provider(p);
+    if (owner->backend->name_taken(bridge::utf8(name))) return NTE_EXISTS;
+    const auto h = handle(); keys.emplace(h, Key{owner, {}, name, pending}); *out = h; return ERROR_SUCCESS;
+  });
+}
+// Bekleyen anahtarı token'da üretir (C_GenerateKeyPair). Giriş yoksa ve sessiz
+// değilse PIN bir kez sorulur.
+SECURITY_STATUS WINAPI finalize_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, DWORD f) {
+  return call([&]() -> SECURITY_STATUS {
+    flags(f, NCRYPT_SILENT_FLAG | NCRYPT_NO_KEY_VALIDATION);
+    auto& k = key(p, h); if (!k.pending) return NTE_BAD_KEY_STATE;
+    pkcs11::KeySpec spec;
+    spec.type = k.pending->type; spec.bits = k.pending->bits; spec.label = bridge::utf8(k.name);
+    spec.sign = k.pending->usage == NCRYPT_ALLOW_SIGNING_FLAG; spec.decrypt = !spec.sign;
+    spec.extractable = k.pending->export_policy == NCRYPT_ALLOW_EXPORT_FLAG;
+    auto& backend = *k.provider->backend;
+    // CreatePersistedKey'den bu yana aynı adla başka bir anahtar oluşmuş olabilir.
+    if (backend.name_taken(spec.label)) return NTE_EXISTS;
+    pkcs11::Key value;
+    try { value = backend.generate(spec); }
+    catch (const pkcs11::Error& e) {
+      if (e.value != CKR_USER_NOT_LOGGED_IN || (f & NCRYPT_SILENT_FLAG)) throw;
+      prompt_login(*k.provider);
+      value = backend.generate(spec);
+    }
+    k.value = std::move(value); k.pending.reset(); return ERROR_SUCCESS;
+  });
+}
+// Anahtarı token'dan siler. Başarılı olursa tanıtıcı da serbest bırakılır
+// (NCryptDeleteKey sözleşmesi); bekleyen anahtarda token'da silinecek bir şey yoktur.
+SECURITY_STATUS WINAPI delete_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, DWORD f) {
+  return call([&]() -> SECURITY_STATUS {
+    flags(f); auto& k = key(p, h);
+    if (!k.pending) {
+      auto& backend = *k.provider->backend;
+      try { backend.destroy(k.value); }
+      catch (const pkcs11::Error& e) {
+        if (e.value != CKR_USER_NOT_LOGGED_IN || (f & NCRYPT_SILENT_FLAG)) throw;
+        prompt_login(*k.provider);
+        backend.destroy(k.value);
+      }
+    }
+    keys.erase(h); return ERROR_SUCCESS;
   });
 }
 // Use the SDK's exact function pointer types for unsupported operations as well.
@@ -325,8 +448,9 @@ NCRYPT_KEY_STORAGE_FUNCTION_TABLE make_table() {
   t.GetProviderProperty = get_provider; t.GetKeyProperty = get_key; t.SetProviderProperty = set_provider; t.SetKeyProperty = set_key;
   t.EnumKeys = enum_keys; t.EnumAlgorithms = enum_algorithms; t.IsAlgSupported = is_supported;
   t.ExportKey = export_key; t.SignHash = sign_hash; t.VerifySignature = verify_signature;
+  t.CreatePersistedKey = create_key; t.FinalizeKey = finalize_key; t.DeleteKey = delete_key;
 #define UNSUPPORTED(field) t.field = &Unsupported<decltype(t.field)>::invoke
-  UNSUPPORTED(CreatePersistedKey); UNSUPPORTED(FinalizeKey); UNSUPPORTED(DeleteKey); UNSUPPORTED(Encrypt); UNSUPPORTED(Decrypt);
+  UNSUPPORTED(Encrypt); UNSUPPORTED(Decrypt);
   UNSUPPORTED(ImportKey); UNSUPPORTED(PromptUser); UNSUPPORTED(NotifyChangeKey); UNSUPPORTED(SecretAgreement); UNSUPPORTED(DeriveKey); UNSUPPORTED(FreeSecret);
 #undef UNSUPPORTED
   return t;

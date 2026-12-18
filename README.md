@@ -72,7 +72,8 @@ prompt interactively. Silent callers must arrange login first.
 | SHA-256/384/512 digest signing | Implemented; independent OpenSSL verification |
 | CNG provider, key enumeration, signing, public export/verification | Implemented; Windows build/runtime pending |
 | Registration and certificate association | Tools implemented; Windows verification pending |
-| Key generation/import/delete, decryption, agreement, private export | Explicitly unsupported |
+| Key generation (RSA 2048/3072/4096, P-256/384/521) and deletion | Implemented in the token (C_GenerateKeyPair, C_DestroyObject); Windows tested |
+| Key import, decryption, agreement, private export | Explicitly unsupported |
 | Always-authenticate keys, PIN pads, hotplug recovery | Unsupported |
 
 See [implementation steps](IMPLEMENTATION_PLAN.md), [architecture](docs/architecture.md),

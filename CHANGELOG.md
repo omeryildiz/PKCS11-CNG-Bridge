@@ -20,3 +20,7 @@
   CKA_ID; duplicate labels are refused. `NCRYPT_KEY_USAGE_PROPERTY`, the legacy key
   spec and the signature algorithm list follow the public object's role, and keys
   without the signing role are refused before any PIN prompt.
+- Key generation and deletion through CNG: `NCryptCreatePersistedKey`/`NCryptFinalizeKey`
+  create RSA 2048/3072/4096 or P-256/384/521 pairs in the token (16-byte random CKA_ID,
+  the CNG name as CKA_LABEL, CKA_SENSITIVE, a single role, optional wrap-only export),
+  and `NCryptDeleteKey` destroys both objects. `bridge-cli` gained `generate` and `delete`.

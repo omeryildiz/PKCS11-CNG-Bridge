@@ -132,6 +132,40 @@ with tempfile.TemporaryDirectory(prefix="bridge-test-") as directory:
         run([cli, "sign", module, "bridge-test", "06", "SHA256", "PKCS1", 0, root / "hash", root / "signature"],
             input=pin + "\n", success=False)
 
+    # Adım 3: köprü üzerinden token'da anahtar üretme ve silme.
+    generated = 0
+    for label, kind, role in (("generated-rsa", "RSA2048", "SIGN"), ("generated-ec", "P-256", "SIGN"),
+                              ("generated-decrypt", "RSA2048", "DECRYPT")):
+        new_id = run([cli, "generate", module, "bridge-test", label, kind, role], input=pin + "\n").strip()
+        assert len(new_id) == 32, new_id  # 16 baytlık rastgele CKA_ID
+        # Aynı adla ikinci anahtar üretilememeli.
+        run([cli, "generate", module, "bridge-test", label, kind, role], input=pin + "\n", success=False)
+        hash_bytes = hashlib.sha256(message).digest()
+        (root / "hash").write_bytes(hash_bytes)
+        padding = "ECDSA" if kind.startswith("P-") else "PKCS1"
+        sign = [cli, "sign", module, "bridge-test", label, "SHA256", padding, 0, root / "hash", root / "signature"]
+        if role == "SIGN":
+            # Üretilen anahtar adıyla açılıp imza atmalı; imza açık anahtarla OpenSSL'de doğrulanmalı.
+            run(common + ["--read-object", "--type", "pubkey", "--id", new_id, "--output-file", root / "generated.der"])
+            run(sign, input=pin + "\n")
+            if padding == "ECDSA":
+                raw = (root / "signature").read_bytes()
+                body = der_integer(raw[:len(raw)//2]) + der_integer(raw[len(raw)//2:])
+                (root / "signature").write_bytes(b"\x30" + bytes([len(body)]) + body)
+            verify = [openssl, "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", root / "generated.der",
+                      "-in", root / "hash", "-sigfile", root / "signature", "-pkeyopt", "digest:sha256"]
+            if padding == "PKCS1":
+                verify += ["-pkeyopt", "rsa_padding_mode:pkcs1"]
+            run(verify)
+        else:
+            run(sign, input=pin + "\n", success=False)  # şifre çözme anahtarı imza atamaz
+        run([cli, "delete", module, "bridge-test", label], input=pin + "\n")
+        run(sign, input=pin + "\n", success=False)  # silinen anahtar artık bulunamaz
+        assert new_id not in run(common + ["--list-objects"]), new_id  # özel ve açık nesne token'da kalmamalı
+        generated += 1
+    # EC anahtarı şifre çözme rolüyle üretilemez; tek rol kuralı.
+    run([cli, "generate", module, "bridge-test", "generated-bad", "P-256", "DECRYPT"], input=pin + "\n", success=False)
+
     (root / "hash").write_bytes(hashlib.sha256(message).digest())
     base = [cli, "sign", module, "bridge-test", "01", "SHA256", "PKCS1", "0", root / "hash", root / "sig"]
     run(base, input=secrets.token_hex(12) + "\n", success=False)
@@ -147,3 +181,4 @@ with tempfile.TemporaryDirectory(prefix="bridge-test-") as directory:
           "out-of-range RSA-1024 key skipped by enumeration")
     print("keys opened by unique label and by hex ID ahead of a matching label; duplicate and unknown names refused; "
           + ("decrypt-only key refused for signing" if role_checked else "decrypt-only role check skipped (pkcs11-tool left CKA_VERIFY set)"))
+    print(f"{generated} keys generated in the token by the bridge, used by name and deleted; duplicate names and EC decryption refused")
