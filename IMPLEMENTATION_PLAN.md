@@ -1,9 +1,10 @@
 # Implementation steps and verification
 
-Scope: bridge existing PKCS#11 RSA/ECDSA signing keys into Windows CNG. Creating,
-importing/deleting keys, decryption and agreement are outside this signing scope;
-these operations return explicit unsupported errors. Private key software
-fallback and invented Microsoft ABI definitions are forbidden.
+Scope: bridge PKCS#11 RSA/ECDSA keys into Windows CNG. That covers signing,
+RSA-OAEP decryption, key generation, import, deletion and transport with a trusted
+AES KEK. Key agreement and plaintext private-key export are outside the scope and
+return explicit unsupported errors. Private key software fallback and invented
+Microsoft ABI definitions are forbidden.
 
 ## Implemented steps
 
@@ -21,11 +22,25 @@ fallback and invented Microsoft ABI definitions are forbidden.
 - [x] Matching-certificate validation and CurrentUser\My KSP association utility.
 - [x] Windows ABI/CNG and .NET test programs; pinned official-header Windows CI.
 - [x] Usage, configuration, limitations and Windows acceptance documentation.
+- [x] RSA 2048–4096 limit and ECDSA digest truncation; strict ECDSA test module.
+- [x] Opening keys by unique CKA_LABEL; key role from the public object.
+- [x] Key generation and deletion in the token through CNG.
+- [x] RSA-OAEP decryption in the token; public-key OAEP encryption.
+- [x] Key import (PKCS#8, BCRYPT RSA full/ECC private blobs) with C_CreateObject.
+- [x] Key transport with a trusted AES KEK (CKM_AES_KEY_WRAP_PAD).
+- [x] Windows mechanism acceptance matrix (`bridge-mechanism-tests`).
 
 ## Evidence still required
 
-- [ ] Run Windows MSVC/SDK/CPDK build and ABI tests (CI prepared, not run here).
+- [x] Run Windows MSVC/SDK/CPDK build and ABI tests: done locally on Windows 11
+      (not by CI). See docs/compatibility.md.
 - [ ] Run Windows token/CNG tests, PIN/flags/buffer/error and lifecycle checks.
+      Done with SoftHSM2 2.5.0: the mechanism matrix and bridge-cng-test. Still open:
+      the PIN dialog, wrong/locked PIN, token removal and multi-process checks.
+- [ ] Verify SHA-2 RSA-OAEP decryption on a module that supports it (SoftHSM 2.5
+      accepts SHA-1 OAEP only).
+- [ ] Run the Linux SoftHSM tests for label lookup, generation/deletion and OAEP.
+      Import and transport have Windows tests only.
 - [ ] Validate .NET, Certificate Store, certutil and SignTool on Windows.
 - [ ] Validate a physical vendor HSM/token; record model, module and mechanisms.
 - [ ] Record performance and vendor shutdown/token removal behavior if required

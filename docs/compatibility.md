@@ -17,14 +17,74 @@ official Windows SDK headers and official CPDK `ncrypt_provider.h` and
 is used. These Windows targets have NOT been compiled or executed in the current
 Linux environment. Windows CI/build and runtime acceptance remain required.
 
+Windows x64 evidence (recorded separately from Linux):
+- Environment: Windows 11 Pro 10.0.26300, MSVC (Visual Studio 18 Build Tools), official
+  Windows SDK and CPDK headers, OASIS PKCS#11 v2.40 headers, SoftHSM2 2.5.0 x64 as the
+  module.
+- The build and all four CTest entries pass, including ksp_abi_tests.
+- After `install.ps1`, `bridge-mechanism-tests.exe` reports 106 passed, 0 failed,
+  0 not yet implemented and 13 skipped.
+  - 12 of the skipped rows are OAEP rows: SoftHSM 2.5 accepts OAEP only with SHA-1.
+  - The other skipped row is the ECDSA truncation row; it passes when the run uses
+    `strict-ecdsa-shim.dll`.
+- This is software-token evidence on one machine. .NET, Certificate Store, certutil,
+  SignTool and physical HSMs were not tested.
+
 Implemented scope: existing RSA (2048–4096 bits) and ECDSA (P-256/P-384/P-521)
 keys, SHA-256/384/512 digest signing, public export, public signature verification,
 key enumeration and certificate association. Matching public and private objects
 must have a unique, nonempty CKA_ID. Public objects must be visible before login.
+Keys can also be opened by a unique CKA_LABEL. The public object's CKA_VERIFY and
+CKA_ENCRYPT define the reported key usage.
 One module and one uniquely labeled token are configured per process.
 
-Not supported: key generation/import/deletion, private-key export, encryption,
-decryption, key agreement, context-specific authentication (CKA_ALWAYS_AUTHENTICATE),
+Key generation through CNG (NCryptCreatePersistedKey/NCryptFinalizeKey) creates
+the pair in the token with C_GenerateKeyPair: RSA 2048/3072/4096 or P-256/384/521,
+a 16-byte random CKA_ID from C_GenerateRandom, the CNG name as CKA_LABEL,
+CKA_SENSITIVE=TRUE and a single role (signing, or decryption for RSA). Export policy
+0 gives CKA_EXTRACTABLE=FALSE; NCRYPT_ALLOW_EXPORT_FLAG gives CKA_EXTRACTABLE=TRUE
+with CKA_WRAP_WITH_TRUSTED=TRUE; plaintext export flags are refused. NCryptDeleteKey
+destroys the private and public objects. Both need a read/write session and login.
+
+RSA-OAEP decryption (NCryptDecrypt) runs in the token with CKM_RSA_PKCS_OAEP:
+SHA-256/384/512 with MGF1 of the same digest and no label, only for keys with the
+decryption role (public CKA_ENCRYPT, private CKA_DECRYPT). NCryptEncrypt uses only the
+public key (BCrypt) and is limited to the same keys. A size query reports the largest
+possible plaintext without contacting the token. SoftHSM 2.5 (the current Windows
+build) accepts CKM_RSA_PKCS_OAEP only with SHA-1, so OAEP decryption cannot be verified
+with it: the mechanism matrix and the SoftHSM test probe the token first and report the
+OAEP rows as skipped instead of failed. Verify OAEP on a module that supports SHA-2 OAEP.
+
+Key import (NCryptImportKey) accepts unencrypted PKCS#8 (`NCRYPT_PKCS8_PRIVATE_KEY_BLOB`,
+the form a PFX key arrives in), `BCRYPT_RSAFULLPRIVATE_BLOB` and `BCRYPT_ECCPRIVATE_BLOB`
+(ECDSA P-256/384/521); RSA must be 2048–4096 bits. The CNG name comes from
+`NCRYPTBUFFER_PKCS_KEY_NAME` and is required; a taken name gives NTE_EXISTS. The blob is
+only parsed (with the Windows ASN.1 decoder for PKCS#8) and written to the token with
+C_CreateObject: a new 16-byte CKA_ID, CKA_SENSITIVE=TRUE, CKA_EXTRACTABLE=FALSE and the
+signing role. With `NCRYPT_DO_NOT_FINALIZE_FLAG` the role and export policy can be set
+before NCryptFinalizeKey, with the same rules as generation. Parsed key material is wiped
+from memory. Not supported: encrypted PKCS#8, RSA blobs without CRT values
+(`BCRYPT_RSAPRIVATE_BLOB`), ECDH keys, PKCS#8 EC keys without the public point, and legacy
+CAPI blobs.
+
+Key transport (wrap/unwrap): an AES secret key with CKA_WRAP or CKA_UNWRAP (a KEK) can be
+opened by its hex CKA_ID or unique CKA_LABEL; key pairs take precedence over secret keys with
+the same name. A KEK is only usable for wrapping: signing, encryption, public export and
+deletion through CNG are refused. NCryptExportKey with a KEK handle and
+`NCRYPT_PKCS8_PRIVATE_KEY_BLOB` wraps the private key in the token with
+CKM_AES_KEY_WRAP_PAD (RFC 5649, the PKCS#11 v2.40 equivalent of KWP). The key must have
+CKA_EXTRACTABLE=TRUE and CKA_WRAP_WITH_TRUSTED=TRUE, and the bridge itself also requires the
+KEK to have CKA_TRUSTED=TRUE. NCryptImportKey with a KEK handle unwraps it with C_UnwrapKey into
+a new pair: a new 16-byte CKA_ID, the given name, the source key's role, and
+CKA_EXTRACTABLE=FALSE (a transported key cannot be transported again). The transport blob is
+bridge-specific: "P11W", version 1, the role, the BCRYPT public key blob and the C_WrapKey
+output. C_UnwrapKey creates only the private object, and an EC point cannot be read from it,
+so the public key travels with the wrapped key. The unwrapped private key is checked
+against it: by modulus for RSA, and for EC by a test signature verified with the public key.
+A mismatch removes the unwrapped key.
+
+Not supported: plaintext private-key export, PKCS#1 v1.5 and raw RSA
+decryption, labeled OAEP, key agreement, context-specific authentication (CKA_ALWAYS_AUTHENTICATE),
 protected authentication paths, automatic token insertion/reconnect or provider
 change notifications. Unsupported operations fail explicitly; there is no private
 key software fallback. A module's advertised capability is still subject to the
