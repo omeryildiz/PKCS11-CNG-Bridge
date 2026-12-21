@@ -516,12 +516,20 @@ CK_OBJECT_HANDLE Backend::private_key(const Key& key) {
 void Backend::destroy(const Key& key) {
   std::lock_guard<std::mutex> lock(module_->mutex);
   if (!module_->f->C_DestroyObject) throw Error(CKR_FUNCTION_NOT_SUPPORTED, "key deletion");
-  const auto priv = private_key(key);
   const auto pub = find(CKO_PUBLIC_KEY, &key.id);
   if (pub.size() != 1) throw Error(CKR_KEY_HANDLE_INVALID, "public key missing or ambiguous");
+  // Önceki bir silme iki adımın arasında yarıda kaldıysa özel nesne yoktur ve açık nesne
+  // sahipsiz kalmıştır. Bu durumda yalnızca açık nesne silinir; böylece silme yeniden
+  // denenerek tamamlanabilir. Giriş yoksa private_key yine "giriş gerekli" der; birden
+  // fazla özel nesne varsa yine reddedilir.
+  CK_OBJECT_HANDLE priv = CK_INVALID_HANDLE;
+  try { priv = private_key(key); }
+  catch (const Error& e) {
+    if (e.value != CKR_KEY_HANDLE_INVALID || !find(CKO_PRIVATE_KEY, &key.id).empty()) throw;
+  }
   const auto session = writer();
   // Önce özel nesne: açık nesne silinemezse bile özel anahtar kalmamış olur.
-  check(module_->f->C_DestroyObject(session, priv), "C_DestroyObject(private)");
+  if (priv != CK_INVALID_HANDLE) check(module_->f->C_DestroyObject(session, priv), "C_DestroyObject(private)");
   check(module_->f->C_DestroyObject(session, pub.front()), "C_DestroyObject(public)");
 }
 Bytes Backend::decrypt(const Key& key, std::string_view digest, const Bytes& cipher) {

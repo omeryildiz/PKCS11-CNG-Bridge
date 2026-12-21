@@ -933,6 +933,21 @@ void delete_tests() {
       require(status != ERROR_SUCCESS, "silinen anahtar yeniden açılabildi");
       return "private ve public nesne silindi; yeniden açma: " + code(status);
     });
+  // Yarıda kalmış silme: özel nesne silinmiş, açık nesne sahipsiz kalmış. NCryptDeleteKey
+  // yeniden denendiğinde kalan açık nesneyi silip işi tamamlayabilmeli.
+  run("Silme C_DestroyObject", "Yarıda kalmış silme tamamlanabilmeli (özel nesne yok, açık nesne kalmış)", [&] {
+    Sweep sweep(*token);
+    Bytes id = {0xdd}; const auto tail = random_bytes(3); id.insert(id.end(), tail.begin(), tail.end());
+    token->generate_pair(id, "mt-delete", CKK_EC, 256, Role::Sign, false);
+    const auto name = bridge::wide(pkcs11::hex(id));
+    NKey k; open_required(name, k);
+    const auto priv = token->by_id(CKO_PRIVATE_KEY, id);
+    require(priv.size() == 1 && token->destroy(priv[0]) == CKR_OK, "özel nesne test için silinemedi");
+    require_ok(NCryptDeleteKey(k.h, NCRYPT_SILENT_FLAG), "NCryptDeleteKey");
+    k.h = 0;  // NCryptDeleteKey başarılı olunca tanıtıcıyı da serbest bırakır.
+    require(token->by_id(CKO_PUBLIC_KEY, id).empty(), "sahipsiz açık nesne token'da hâlâ duruyor");
+    return std::string("sahipsiz açık nesne silindi");
+  });
 }
 void wrap_tests() {
   for (const auto& s : transport)
