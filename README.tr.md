@@ -81,7 +81,10 @@ Windows kontrolleri [kullanım kılavuzunda](docs/usage.tr.md).
   `BCRYPT_RSAFULLPRIVATE_BLOB` ve `BCRYPT_ECCPRIVATE_BLOB`. Anahtar `C_CreateObject` ile
   token'a yazılır: yeni 16 baytlık `CKA_ID`, `CKA_SENSITIVE=TRUE`, varsayılan olarak
   dışarı taşınamaz ve imza rolü.
-- Özel anahtar dışa aktarma, PKCS#1 v1.5 / dolgusuz RSA şifre
+- Güvenilir AES anahtar sarma anahtarı (KEK) ile anahtar taşıma: taşınabilir olarak
+  üretilmiş anahtar token'da `CKM_AES_KEY_WRAP_PAD` ile sarılır ve başka bir token'da
+  açılır. Açılan anahtar yeniden taşınamaz.
+- Özel anahtarı düz metin olarak dışa aktarma, PKCS#1 v1.5 / dolgusuz RSA şifre
   çözme ve anahtar anlaşması desteklenmez. `CKA_ALWAYS_AUTHENTICATE` ve PIN-pad akışları desteklenmez.
 
 [Uygulama adımları](IMPLEMENTATION_PLAN.md) · [Doğrulama sınırları](docs/compatibility.md)

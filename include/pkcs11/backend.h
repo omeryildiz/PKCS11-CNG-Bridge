@@ -24,6 +24,9 @@ struct Key {
   // CKA_VERIFY → imza, CKA_ENCRYPT → şifre çözme. Asıl izin yine özel
   // nesnedeki CKA_SIGN/CKA_DECRYPT ile işlem sırasında kontrol edilir.
   bool can_sign = false, can_decrypt = false;
+  // Adım 6: anahtar sarma anahtarı (KEK, type == CKK_AES). Açık nesnesi yoktur;
+  // yalnızca sarma/açma için kullanılır. trusted: CKA_TRUSTED.
+  bool can_wrap = false, can_unwrap = false, trusted = false;
   std::size_t signature_size() const;
 };
 // Token'da üretilecek anahtar çifti (Adım 3). Anahtarın tek bir rolü olur:
@@ -79,6 +82,12 @@ class Backend {
   // Dışarıdan getirilen anahtar çiftini token'a yazar (Adım 5): yeni 16 baytlık
   // CKA_ID, CKA_SENSITIVE=TRUE, istenen rol. Giriş yapılmış olmalıdır.
   Key import(const ImportedKey& key);
+  // Adım 6: taşınabilir (EXTRACTABLE + WRAP_WITH_TRUSTED) özel anahtarı güvenilir
+  // KEK ile CKM_AES_KEY_WRAP_PAD kullanarak sarar. Giriş yapılmış olmalıdır.
+  Bytes wrap(const Key& key, const Key& kek);
+  // Sarılmış özel anahtarı KEK ile token'da açar ve `shape` içindeki açık kısımla
+  // açık nesnesini oluşturur (özel alanlar kullanılmaz). Giriş yapılmış olmalıdır.
+  Key unwrap(const Key& kek, const Bytes& wrapped, const ImportedKey& shape);
   // Anahtarın özel ve açık nesnesini token'dan siler. Giriş yapılmış olmalıdır.
   void destroy(const Key& key);
   Bytes certificate(const Bytes& id);
@@ -100,6 +109,8 @@ class Backend {
   Bytes attribute(CK_OBJECT_HANDLE, CK_ATTRIBUTE_TYPE);
   bool flag(CK_OBJECT_HANDLE, CK_ATTRIBUTE_TYPE, bool missing);
   Key describe(CK_OBJECT_HANDLE);
+  Key describe_secret(CK_OBJECT_HANDLE);
+  CK_OBJECT_HANDLE create_public(CK_SESSION_HANDLE, const Bytes& id, const ImportedKey&, const Bytes& params, const Bytes& point);
 };
 std::string hex(const Bytes&);
 Bytes unhex(std::string_view);

@@ -31,3 +31,6 @@
   `BCRYPT_ECCPRIVATE_BLOB` are written to the token with `C_CreateObject` (new CKA_ID,
   CKA_SENSITIVE, not extractable, signing role); `NCRYPT_DO_NOT_FINALIZE_FLAG` allows
   choosing the role and export policy before `NCryptFinalizeKey`.
+- Key transport with a trusted AES KEK: KEKs can be opened by name, `NCryptExportKey` wraps
+  transportable keys with `CKM_AES_KEY_WRAP_PAD` in the token, and `NCryptImportKey`
+  unwraps them into a new, non-extractable pair after checking that the public key matches.

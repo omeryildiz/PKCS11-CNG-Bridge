@@ -51,6 +51,10 @@ SECURITY_STATUS status(CK_RV rv) {
     case CKR_TEMPLATE_INCONSISTENT: return NTE_INVALID_PARAMETER;
     case CKR_ENCRYPTED_DATA_INVALID: case CKR_ENCRYPTED_DATA_LEN_RANGE: return NTE_BAD_DATA;
     case CKR_SESSION_READ_ONLY: case CKR_TOKEN_WRITE_PROTECTED: return NTE_PERM;
+    case CKR_KEY_UNEXTRACTABLE: case CKR_KEY_NOT_WRAPPABLE: return NTE_PERM;
+    case CKR_WRAPPED_KEY_INVALID: case CKR_WRAPPED_KEY_LEN_RANGE: return NTE_BAD_DATA;
+    case CKR_WRAPPING_KEY_TYPE_INCONSISTENT: case CKR_UNWRAPPING_KEY_TYPE_INCONSISTENT:
+    case CKR_WRAPPING_KEY_HANDLE_INVALID: case CKR_UNWRAPPING_KEY_HANDLE_INVALID: return NTE_BAD_KEY;
     default: return NTE_INTERNAL_ERROR;
   }
 }
@@ -111,8 +115,11 @@ PBYTE allocate(std::size_t size) {
   try { buffers.insert(p); } catch (...) { HeapFree(GetProcessHeap(), 0, p); throw; }
   return p;
 }
+// Adım 6: imza/şifreleme için kullanılabilen anahtar çifti mi (KEK değil mi)?
+bool asymmetric(const pkcs11::Key& k) { return k.type == CKK_RSA || k.type == CKK_EC; }
 LPCWSTR algorithm(const pkcs11::Key& k) {
   if (k.type == CKK_RSA) return BCRYPT_RSA_ALGORITHM;
+  if (k.type == CKK_AES) return BCRYPT_AES_ALGORITHM;  // Adım 6: KEK
   if (k.bits == 256) return BCRYPT_ECDSA_P256_ALGORITHM;
   if (k.bits == 384) return BCRYPT_ECDSA_P384_ALGORITHM;
   return BCRYPT_ECDSA_P521_ALGORITHM;
@@ -193,6 +200,12 @@ SECURITY_STATUS WINAPI get_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, LPCWST
       return output(&number, sizeof number, out, cap, result);
     }
     if (equal(property, NCRYPT_ALGORITHM_PROPERTY)) return text_output(algorithm(k.value), out, cap, result);
+    // Adım 6: KEK yalnızca adını, algoritmasını ve boyunu bildirir.
+    if (!asymmetric(k.value)) {
+      if (equal(property, NCRYPT_ALGORITHM_GROUP_PROPERTY)) return text_output(NCRYPT_AES_ALGORITHM_GROUP, out, cap, result);
+      if (!equal(property, NCRYPT_LENGTH_PROPERTY)) return NTE_NOT_SUPPORTED;
+      const DWORD bits = k.value.bits; return output(&bits, sizeof bits, out, cap, result);
+    }
     if (equal(property, NCRYPT_ALGORITHM_GROUP_PROPERTY)) return text_output(k.value.type == CKK_RSA ? NCRYPT_RSA_ALGORITHM_GROUP : NCRYPT_ECDSA_ALGORITHM_GROUP, out, cap, result);
     if (equal(property, NCRYPT_CERTIFICATE_PROPERTY)) { const auto der = k.provider->backend->certificate(k.value.id); return output(der.data(), der.size(), out, cap, result); }
     DWORD value;
@@ -304,11 +317,49 @@ SECURITY_STATUS WINAPI is_supported(NCRYPT_PROV_HANDLE p, LPCWSTR name, DWORD f)
     return NTE_NOT_SUPPORTED;
   });
 }
+void prompt_login(Provider& p);
+// Giriş gerektiren bir token işlemi: giriş yoksa ve çağrı sessiz değilse PIN bir kez
+// sorulur ve işlem yeniden denenir.
+template<class F> auto with_login(Provider& p, DWORD f, F&& op) {
+  try { return op(); }
+  catch (const pkcs11::Error& e) {
+    if (e.value != CKR_USER_NOT_LOGGED_IN || (f & NCRYPT_SILENT_FLAG)) throw;
+    prompt_login(p);
+    return op();
+  }
+}
+// Adım 6: köprünün taşıma biçimi (KEK ile NCRYPT_PKCS8_PRIVATE_KEY_BLOB). C_UnwrapKey yalnızca
+// özel nesneyi oluşturur ve EC noktası özel nesneden okunamaz; bu yüzden açık anahtar da taşınır.
+// Düzen: "P11W", sürüm 1, rol (1 imza / 2 şifre çözme), 2 boş bayt,
+//        ULONG boy + BCRYPT açık anahtar blob'u, ULONG boy + C_WrapKey çıktısı (RFC 5649 ile sarılmış PKCS#8).
+constexpr BYTE transport_magic[4] = {'P', '1', '1', 'W'};
+Bytes transport_blob(const pkcs11::Key& k, const Bytes& wrapped) {
+  Bytes out(transport_magic, transport_magic + sizeof transport_magic);
+  out.push_back(1); out.push_back(k.can_sign ? 1 : 2); out.push_back(0); out.push_back(0);
+  auto append = [&](const Bytes& part) {
+    const auto n = static_cast<ULONG>(part.size()); const auto bytes = reinterpret_cast<const BYTE*>(&n);
+    out.insert(out.end(), bytes, bytes + sizeof n); out.insert(out.end(), part.begin(), part.end());
+  };
+  append(public_blob(k)); append(wrapped);
+  return out;
+}
 SECURITY_STATUS WINAPI export_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, NCRYPT_KEY_HANDLE wrapping, LPCWSTR type,
     NCryptBufferDesc* parameters, PBYTE out, DWORD cap, DWORD* result, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
-    flags(f); const auto& k = ready(p, h).value;
-    if (wrapping || parameters || !type) return NTE_INVALID_PARAMETER;
+    flags(f); auto& source = ready(p, h); const auto& k = source.value;
+    // Adım 6: KEK verilmişse özel anahtar token'da sarılarak (wrap) dışa aktarılır.
+    if (wrapping) {
+      if (parameters || !result) return NTE_INVALID_PARAMETER;
+      if (!equal(type, NCRYPT_PKCS8_PRIVATE_KEY_BLOB) || !asymmetric(k)) return NTE_NOT_SUPPORTED;
+      if (!k.can_sign && !k.can_decrypt) return NTE_PERM;
+      const auto& kek = ready(p, wrapping).value;
+      if (asymmetric(kek)) return NTE_INVALID_PARAMETER;
+      const auto wrapped = with_login(*source.provider, f, [&] { return source.provider->backend->wrap(k, kek); });
+      const auto blob = transport_blob(k, wrapped);
+      return output(blob.data(), blob.size(), out, cap, result);
+    }
+    if (parameters || !type) return NTE_INVALID_PARAMETER;
+    if (!asymmetric(k)) return NTE_NOT_SUPPORTED;  // Adım 6: KEK'in dışa aktarılacak açık kısmı yok
     if (!equal(type, BCRYPT_PUBLIC_KEY_BLOB) && !equal(type, k.type == CKK_RSA ? BCRYPT_RSAPUBLIC_BLOB : BCRYPT_ECCPUBLIC_BLOB)) return NTE_NOT_SUPPORTED;
     const auto blob = public_blob(k); return output(blob.data(), blob.size(), out, cap, result);
   });
@@ -374,6 +425,7 @@ SECURITY_STATUS WINAPI sign_hash(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, void
 SECURITY_STATUS WINAPI verify_signature(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, void* info, PBYTE hash, DWORD size, PBYTE signature, DWORD signature_size, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
     const auto& k = ready(p, h).value; if (!hash || !signature) return NTE_INVALID_PARAMETER;
+    if (!asymmetric(k)) return NTE_NOT_SUPPORTED;  // Adım 6: KEK ile imza doğrulama yok
     const auto options = parameters(k, info, size, f); const auto blob = public_blob(k);
     struct PublicKey { BCRYPT_ALG_HANDLE alg = nullptr; BCRYPT_KEY_HANDLE key = nullptr;
       ~PublicKey() { if (key) BCryptDestroyKey(key); if (alg) BCryptCloseAlgorithmProvider(alg, 0); } } public_key;
@@ -566,6 +618,76 @@ pkcs11::Key store(Provider& p, const pkcs11::ImportedKey& material, DWORD f) {
     return p.backend->import(material);
   }
 }
+// Adım 6: taşıma biçimindeki açık anahtar (BCRYPT_RSAPUBLIC_BLOB / ECDSA BCRYPT_ECCPUBLIC_BLOB).
+void read_public(const Bytes& blob, pkcs11::ImportedKey& out) {
+  Reader reader{blob.data(), blob.size()};
+  ULONG magic = 0;
+  if (blob.size() < sizeof magic) bad_data();
+  std::memcpy(&magic, blob.data(), sizeof magic);
+  if (magic == BCRYPT_RSAPUBLIC_MAGIC) {
+    BCRYPT_RSAKEY_BLOB header{};
+    if (blob.size() < sizeof header) bad_data();
+    std::memcpy(&header, blob.data(), sizeof header); reader.take(sizeof header);
+    if (header.cbPrime1 || header.cbPrime2) bad_data();
+    out.type = CKK_RSA;
+    out.public_exponent = reader.take(header.cbPublicExp); out.modulus = reader.take(header.cbModulus);
+  } else if (magic == BCRYPT_ECDSA_PUBLIC_P256_MAGIC || magic == BCRYPT_ECDSA_PUBLIC_P384_MAGIC || magic == BCRYPT_ECDSA_PUBLIC_P521_MAGIC) {
+    BCRYPT_ECCKEY_BLOB header{};
+    if (blob.size() < sizeof header) bad_data();
+    std::memcpy(&header, blob.data(), sizeof header); reader.take(sizeof header);
+    out.type = CKK_EC;
+    out.bits = magic == BCRYPT_ECDSA_PUBLIC_P256_MAGIC ? 256 : magic == BCRYPT_ECDSA_PUBLIC_P384_MAGIC ? 384 : 521;
+    if (header.cbKey != (out.bits + 7) / 8) bad_data();
+    const auto x = reader.take(header.cbKey), y = reader.take(header.cbKey);
+    out.ec_point = {4}; out.ec_point.insert(out.ec_point.end(), x.begin(), x.end()); out.ec_point.insert(out.ec_point.end(), y.begin(), y.end());
+  } else bad_data();
+  if (reader.left) bad_data();
+}
+// Adım 6: taşıma biçimini çözer (bkz. transport_blob). Rol ve açık kısım `shape`'e yazılır;
+// sarılmış veri döndürülür.
+Bytes read_transport(const BYTE* data, std::size_t size, pkcs11::ImportedKey& shape) {
+  Reader reader{data, size};
+  const auto head = reader.take(8);
+  if (!std::equal(transport_magic, transport_magic + sizeof transport_magic, head.begin()) || head[4] != 1 || head[6] || head[7]) bad_data();
+  if (head[5] == 1) { shape.sign = true; shape.decrypt = false; }
+  else if (head[5] == 2) { shape.sign = false; shape.decrypt = true; }
+  else bad_data();
+  auto part = [&] {
+    ULONG n = 0; const auto length = reader.take(sizeof n); std::memcpy(&n, length.data(), sizeof n);
+    return reader.take(n);
+  };
+  const auto pub = part(); auto wrapped = part();
+  if (reader.left) bad_data();
+  read_public(pub, shape);
+  return wrapped;
+}
+// Adım 6: açılan EC anahtarının taşınan açık noktaya ait olduğunu, token'da bir deneme imzası
+// atıp açık anahtarla doğrulayarak denetler (RSA'da modülüs zaten token'da karşılaştırılır).
+// Eşleşmezse açılan anahtar token'dan silinir.
+void confirm_pair(Provider& p, const pkcs11::Key& k) {
+  bool valid = false;
+  try {
+    Bytes hash(32);
+    if (BCryptGenRandom(nullptr, hash.data(), static_cast<ULONG>(hash.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+      throw static_cast<SECURITY_STATUS>(NTE_INTERNAL_ERROR);
+    auto signature = p.backend->sign(k, "SHA256", "", 0, hash);
+    const auto blob = public_blob(k);
+    struct PublicKey { BCRYPT_ALG_HANDLE alg = nullptr; BCRYPT_KEY_HANDLE key = nullptr;
+      ~PublicKey() { if (key) BCryptDestroyKey(key); if (alg) BCryptCloseAlgorithmProvider(alg, 0); } } public_key;
+    valid = BCryptOpenAlgorithmProvider(&public_key.alg, algorithm(k), nullptr, 0) >= 0 &&
+            BCryptImportKeyPair(public_key.alg, nullptr, BCRYPT_ECCPUBLIC_BLOB, &public_key.key,
+                                const_cast<PUCHAR>(blob.data()), static_cast<ULONG>(blob.size()), 0) >= 0 &&
+            BCryptVerifySignature(public_key.key, nullptr, hash.data(), static_cast<ULONG>(hash.size()),
+                                  signature.data(), static_cast<ULONG>(signature.size()), 0) >= 0;
+  } catch (...) {
+    try { p.backend->destroy(k); } catch (...) {}
+    throw;
+  }
+  if (!valid) {
+    try { p.backend->destroy(k); } catch (...) {}
+    bad_data();
+  }
+}
 SECURITY_STATUS WINAPI import_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE wrapping, LPCWSTR type, NCryptBufferDesc* parameters,
     NCRYPT_KEY_HANDLE* out, PBYTE data, DWORD size, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
@@ -573,11 +695,22 @@ SECURITY_STATUS WINAPI import_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE wrappi
     if (!out) return NTE_INVALID_PARAMETER; *out = 0;
     auto owner = provider(p);
     if (!type || !data || !size) return NTE_INVALID_PARAMETER;
-    // Sarılmış (KEK ile şifreli) anahtar Adım 6'da gelecek.
-    if (wrapping) return NTE_NOT_SUPPORTED;
     // Anahtar token'da kalıcı saklanır ve adıyla geri açılır: adsız (geçici) anahtar yok.
     const auto name = import_name(parameters);
     if (name.empty()) return NTE_NOT_SUPPORTED;
+    // Adım 6: sarılmış anahtar KEK ile token'da açılır (unwrap); rolü kaynak anahtardan gelir,
+    // açılan anahtar yeniden dışarı taşınamaz.
+    if (wrapping) {
+      if (!equal(type, NCRYPT_PKCS8_PRIVATE_KEY_BLOB) || (f & NCRYPT_DO_NOT_FINALIZE_FLAG)) return NTE_NOT_SUPPORTED;
+      const auto& kek = ready(p, wrapping).value;
+      if (asymmetric(kek)) return NTE_INVALID_PARAMETER;
+      pkcs11::ImportedKey shape; const auto wrapped = read_transport(data, size, shape);
+      shape.label = bridge::utf8(name);
+      if (owner->backend->name_taken(shape.label)) return NTE_EXISTS;
+      const auto value = with_login(*owner, f, [&] { return owner->backend->unwrap(kek, wrapped, shape); });
+      if (value.type == CKK_EC) confirm_pair(*owner, value);
+      const auto h = handle(); keys.emplace(h, Key{owner, value, name}); *out = h; return ERROR_SUCCESS;
+    }
     auto material = std::make_shared<pkcs11::ImportedKey>();
     if (equal(type, NCRYPT_PKCS8_PRIVATE_KEY_BLOB)) read_pkcs8(data, size, *material);
     else if (equal(type, BCRYPT_RSAFULLPRIVATE_BLOB) || equal(type, BCRYPT_ECCPRIVATE_BLOB) || equal(type, BCRYPT_PRIVATE_KEY_BLOB)) {
@@ -663,6 +796,7 @@ SECURITY_STATUS WINAPI finalize_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, D
 SECURITY_STATUS WINAPI delete_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
     flags(f); auto& k = key(p, h);
+    if (!k.pending && !asymmetric(k.value)) return NTE_NOT_SUPPORTED;  // Adım 6: KEK CNG'den silinmez
     if (!k.pending) {
       auto& backend = *k.provider->backend;
       try { backend.destroy(k.value); }

@@ -218,17 +218,45 @@ Key Backend::open(const std::string& name) {
     const auto objects = find(CKO_PUBLIC_KEY, &id);
     if (objects.size() > 1) throw Error(CKR_KEY_HANDLE_INVALID, "public key id ambiguous");
     if (objects.size() == 1) return describe(objects.front());
+    // Adım 6: açık nesnesi olmayan gizli anahtar (KEK). Anahtar çiftleri önceliklidir.
+    const auto secrets = find(CKO_SECRET_KEY, &id);
+    if (secrets.size() > 1) throw Error(CKR_KEY_HANDLE_INVALID, "secret key id ambiguous");
+    if (secrets.size() == 1) return describe_secret(secrets.front());
   }
   const auto objects = find(CKO_PUBLIC_KEY, nullptr, &name);
+  if (objects.empty()) {
+    const auto secrets = find(CKO_SECRET_KEY, nullptr, &name);
+    if (secrets.size() != 1) throw Error(CKR_KEY_HANDLE_INVALID, "key name missing or ambiguous");
+    return describe_secret(secrets.front());
+  }
   if (objects.size() != 1) throw Error(CKR_KEY_HANDLE_INVALID, "public key name missing or ambiguous");
   return describe(objects.front());
+}
+// Adım 6: anahtar sarma anahtarı (KEK). Yalnızca CKA_WRAP ya da CKA_UNWRAP taşıyan
+// AES gizli anahtarları kabul edilir; anahtarın değeri hiçbir zaman okunmaz.
+Key Backend::describe_secret(CK_OBJECT_HANDLE object) {
+  Key k; k.id = attribute(object, CKA_ID);
+  if (k.id.empty()) throw Error(CKR_KEY_HANDLE_INVALID, "empty CKA_ID");
+  auto label = attribute(object, CKA_LABEL); k.label.assign(label.begin(), label.end());
+  k.type = scalar<CK_KEY_TYPE>(attribute(object, CKA_KEY_TYPE));
+  if (k.type != CKK_AES) throw Error(CKR_KEY_TYPE_INCONSISTENT, "secret key type");
+  k.bits = static_cast<unsigned>(scalar<CK_ULONG>(attribute(object, CKA_VALUE_LEN)) * 8);
+  k.can_wrap = flag(object, CKA_WRAP, false);
+  k.can_unwrap = flag(object, CKA_UNWRAP, false);
+  k.trusted = flag(object, CKA_TRUSTED, false);
+  if (!k.can_wrap && !k.can_unwrap) throw Error(CKR_KEY_FUNCTION_NOT_PERMITTED, "secret key is not a KEK");
+  return k;
 }
 bool Backend::name_taken(const std::string& name) {
   Bytes id;
   try { id = unhex(name); } catch (const std::invalid_argument&) {}
   std::lock_guard<std::mutex> lock(module_->mutex);
-  if (!id.empty() && !find(CKO_PUBLIC_KEY, &id).empty()) return true;
-  return !find(CKO_PUBLIC_KEY, nullptr, &name).empty();
+  // Gizli anahtarlar (KEK) da adıyla açılabildiği için onların adları da dolu sayılır.
+  for (CK_OBJECT_CLASS cls : {CKO_PUBLIC_KEY, CKO_SECRET_KEY}) {
+    if (!id.empty() && !find(cls, &id).empty()) return true;
+    if (!find(cls, nullptr, &name).empty()) return true;
+  }
+  return false;
 }
 // Modül kilidi tutulurken çağrılır. Giriş durumu token'daki tüm oturumlarda
 // ortak olduğu için yeni oturum ayrıca giriş istemez.
@@ -300,16 +328,17 @@ Key Backend::generate(const KeySpec& spec) {
   try { return describe(pub_handle); }
   catch (...) { f->C_DestroyObject(session, priv_handle); f->C_DestroyObject(session, pub_handle); throw; }
 }
-Key Backend::import(const ImportedKey& in) {
+namespace {
+// İçe aktarılan ya da sarılmış gelen anahtarın adını, rolünü ve açık kısmını denetler.
+// EC için eğri parametresini ve DER OCTET STRING içindeki noktayı hazırlar.
+void check_public(const ImportedKey& in, Bytes& params, Bytes& point) {
   if (in.label.empty() || in.label.find('\0') != std::string::npos) throw Error(CKR_ARGUMENTS_BAD, "key label");
   // Üretmedeki kurallar: tek rol; şifre çözme yalnızca RSA'da.
   if (in.sign == in.decrypt || (in.decrypt && in.type != CKK_RSA)) throw Error(CKR_TEMPLATE_INCONSISTENT, "key role");
-  Bytes params, point;
   if (in.type == CKK_RSA) {
     const auto bits = bit_length(in.modulus);
     if (bits != 2048 && bits != 3072 && bits != 4096) throw Error(CKR_KEY_SIZE_RANGE, "RSA key bits");
-    for (const Bytes* b : {&in.public_exponent, &in.private_exponent, &in.prime1, &in.prime2, &in.exponent1, &in.exponent2, &in.coefficient})
-      if (b->empty()) throw Error(CKR_TEMPLATE_INCOMPLETE, "RSA private key");
+    if (in.public_exponent.empty()) throw Error(CKR_TEMPLATE_INCOMPLETE, "RSA public exponent");
   } else if (in.type == CKK_EC) {
     if (in.bits == 256) params = unhex("06082a8648ce3d030107");
     else if (in.bits == 384) params = unhex("06052b81040022");
@@ -317,40 +346,69 @@ Key Backend::import(const ImportedKey& in) {
     else throw Error(CKR_DOMAIN_PARAMS_INVALID, "EC curve");
     const std::size_t n = (in.bits + 7) / 8;
     if (in.ec_point.size() != 1 + 2 * n || in.ec_point[0] != 4) throw Error(CKR_ATTRIBUTE_VALUE_INVALID, "EC point");
-    if (in.value.empty() || in.value.size() > n) throw Error(CKR_ATTRIBUTE_VALUE_INVALID, "EC private value");
     // CKA_EC_POINT, DER OCTET STRING içinde saklanır (describe ile aynı biçim).
     point = {0x04};
     if (in.ec_point.size() >= 128) point.push_back(0x81);
     point.push_back(static_cast<unsigned char>(in.ec_point.size()));
     point.insert(point.end(), in.ec_point.begin(), in.ec_point.end());
   } else throw Error(CKR_KEY_TYPE_INCONSISTENT, "key type");
+}
+// Baştaki sıfır baytlar olmadan büyük tamsayı (karşılaştırma için).
+Bytes stripped(const Bytes& b) {
+  auto first = std::find_if(b.begin(), b.end(), [](unsigned char c) { return c != 0; });
+  return Bytes(first, b.end());
+}
+}
+// İçe aktarılan ya da açılan (unwrap) anahtarın açık nesnesini oluşturur (modül kilidi altında).
+CK_OBJECT_HANDLE Backend::create_public(CK_SESSION_HANDLE session, const Bytes& id, const ImportedKey& in,
+                                        const Bytes& params, const Bytes& point) {
+  CK_OBJECT_CLASS cls = CKO_PUBLIC_KEY; CK_KEY_TYPE type = in.type;
+  CK_BBOOL yes = CK_TRUE, no = CK_FALSE;
+  CK_BBOOL sign = in.sign ? CK_TRUE : CK_FALSE, decrypt = in.decrypt ? CK_TRUE : CK_FALSE;
+  auto ptr = [](const Bytes& b) { return const_cast<unsigned char*>(b.data()); };
+  std::vector<CK_ATTRIBUTE> pub = {
+      {CKA_CLASS, &cls, sizeof cls}, {CKA_KEY_TYPE, &type, sizeof type}, {CKA_TOKEN, &yes, sizeof yes},
+      {CKA_PRIVATE, &no, sizeof no}, {CKA_ID, ptr(id), length(id.size())},
+      {CKA_LABEL, const_cast<char*>(in.label.data()), length(in.label.size())},
+      {CKA_VERIFY, &sign, sizeof sign}, {CKA_ENCRYPT, &decrypt, sizeof decrypt}, {CKA_WRAP, &no, sizeof no}};
+  if (in.type == CKK_RSA) {
+    pub.push_back({CKA_MODULUS, ptr(in.modulus), length(in.modulus.size())});
+    pub.push_back({CKA_PUBLIC_EXPONENT, ptr(in.public_exponent), length(in.public_exponent.size())});
+  } else {
+    pub.push_back({CKA_EC_PARAMS, ptr(params), length(params.size())});
+    pub.push_back({CKA_EC_POINT, ptr(point), length(point.size())});
+  }
+  CK_OBJECT_HANDLE handle = CK_INVALID_HANDLE;
+  check(module_->f->C_CreateObject(session, pub.data(), length(pub.size()), &handle), "C_CreateObject(public)");
+  return handle;
+}
+Key Backend::import(const ImportedKey& in) {
+  Bytes params, point; check_public(in, params, point);
+  if (in.type == CKK_RSA) {
+    for (const Bytes* b : {&in.private_exponent, &in.prime1, &in.prime2, &in.exponent1, &in.exponent2, &in.coefficient})
+      if (b->empty()) throw Error(CKR_TEMPLATE_INCOMPLETE, "RSA private key");
+  } else if (in.value.empty() || in.value.size() > (in.bits + 7) / 8) {
+    throw Error(CKR_ATTRIBUTE_VALUE_INVALID, "EC private value");
+  }
   std::lock_guard<std::mutex> lock(module_->mutex);
   auto f = module_->f;
   if (!f->C_CreateObject || !f->C_DestroyObject || !f->C_GenerateRandom) throw Error(CKR_FUNCTION_NOT_SUPPORTED, "key import");
   const auto session = writer();
   const auto id = new_id(session);
-  CK_OBJECT_CLASS pub_class = CKO_PUBLIC_KEY, priv_class = CKO_PRIVATE_KEY; CK_KEY_TYPE type = in.type;
+  CK_OBJECT_CLASS priv_class = CKO_PRIVATE_KEY; CK_KEY_TYPE type = in.type;
   CK_BBOOL yes = CK_TRUE, no = CK_FALSE;
   CK_BBOOL sign = in.sign ? CK_TRUE : CK_FALSE, decrypt = in.decrypt ? CK_TRUE : CK_FALSE;
   CK_BBOOL extractable = in.extractable ? CK_TRUE : CK_FALSE;
-  auto* id_data = const_cast<unsigned char*>(id.data());
-  auto* label_data = const_cast<char*>(in.label.data());
   auto ptr = [](const Bytes& b) { return const_cast<unsigned char*>(b.data()); };
-  std::vector<CK_ATTRIBUTE> pub = {
-      {CKA_CLASS, &pub_class, sizeof pub_class}, {CKA_KEY_TYPE, &type, sizeof type}, {CKA_TOKEN, &yes, sizeof yes},
-      {CKA_PRIVATE, &no, sizeof no}, {CKA_ID, id_data, length(id.size())}, {CKA_LABEL, label_data, length(in.label.size())},
-      {CKA_VERIFY, &sign, sizeof sign}, {CKA_ENCRYPT, &decrypt, sizeof decrypt}, {CKA_WRAP, &no, sizeof no}};
   std::vector<CK_ATTRIBUTE> priv = {
       {CKA_CLASS, &priv_class, sizeof priv_class}, {CKA_KEY_TYPE, &type, sizeof type}, {CKA_TOKEN, &yes, sizeof yes},
       {CKA_PRIVATE, &yes, sizeof yes}, {CKA_SENSITIVE, &yes, sizeof yes}, {CKA_EXTRACTABLE, &extractable, sizeof extractable},
-      {CKA_ID, id_data, length(id.size())}, {CKA_LABEL, label_data, length(in.label.size())},
+      {CKA_ID, ptr(id), length(id.size())}, {CKA_LABEL, const_cast<char*>(in.label.data()), length(in.label.size())},
       {CKA_SIGN, &sign, sizeof sign}, {CKA_DECRYPT, &decrypt, sizeof decrypt}, {CKA_UNWRAP, &no, sizeof no}};
   if (in.extractable) priv.push_back({CKA_WRAP_WITH_TRUSTED, &yes, sizeof yes});
   if (in.type == CKK_RSA) {
-    for (auto* list : {&pub, &priv}) {
-      list->push_back({CKA_MODULUS, ptr(in.modulus), length(in.modulus.size())});
-      list->push_back({CKA_PUBLIC_EXPONENT, ptr(in.public_exponent), length(in.public_exponent.size())});
-    }
+    priv.push_back({CKA_MODULUS, ptr(in.modulus), length(in.modulus.size())});
+    priv.push_back({CKA_PUBLIC_EXPONENT, ptr(in.public_exponent), length(in.public_exponent.size())});
     priv.push_back({CKA_PRIVATE_EXPONENT, ptr(in.private_exponent), length(in.private_exponent.size())});
     priv.push_back({CKA_PRIME_1, ptr(in.prime1), length(in.prime1.size())});
     priv.push_back({CKA_PRIME_2, ptr(in.prime2), length(in.prime2.size())});
@@ -358,19 +416,90 @@ Key Backend::import(const ImportedKey& in) {
     priv.push_back({CKA_EXPONENT_2, ptr(in.exponent2), length(in.exponent2.size())});
     priv.push_back({CKA_COEFFICIENT, ptr(in.coefficient), length(in.coefficient.size())});
   } else {
-    pub.push_back({CKA_EC_PARAMS, params.data(), length(params.size())});
-    pub.push_back({CKA_EC_POINT, point.data(), length(point.size())});
     priv.push_back({CKA_EC_PARAMS, params.data(), length(params.size())});
     priv.push_back({CKA_VALUE, ptr(in.value), length(in.value.size())});
   }
   // Önce özel nesne: giriş yoksa token'da hiçbir şey oluşmadan hata döner.
   CK_OBJECT_HANDLE priv_handle = CK_INVALID_HANDLE, pub_handle = CK_INVALID_HANDLE;
   check(f->C_CreateObject(session, priv.data(), length(priv.size()), &priv_handle), "C_CreateObject(private)");
-  const auto rv = f->C_CreateObject(session, pub.data(), length(pub.size()), &pub_handle);
-  if (rv != CKR_OK) { f->C_DestroyObject(session, priv_handle); throw Error(rv, "C_CreateObject(public)"); }
-  // Köprünün kullanamayacağı bir anahtar token'da bırakılmaz.
-  try { return describe(pub_handle); }
-  catch (...) { f->C_DestroyObject(session, priv_handle); f->C_DestroyObject(session, pub_handle); throw; }
+  // Köprünün kullanamayacağı bir anahtar token'da yarım bırakılmaz.
+  try { pub_handle = create_public(session, id, in, params, point); return describe(pub_handle); }
+  catch (...) {
+    f->C_DestroyObject(session, priv_handle);
+    if (pub_handle != CK_INVALID_HANDLE) f->C_DestroyObject(session, pub_handle);
+    throw;
+  }
+}
+// Adım 6: özel anahtarı güvenilir KEK ile sarar (CKM_AES_KEY_WRAP_PAD, RFC 5649).
+// Sarılmış veri token'dan çıkar; özel anahtarın düz hali hiçbir zaman çıkmaz.
+Bytes Backend::wrap(const Key& key, const Key& kek) {
+  if (key.type != CKK_RSA && key.type != CKK_EC) throw Error(CKR_KEY_TYPE_INCONSISTENT, "wrapped key type");
+  if (kek.type != CKK_AES || !kek.can_wrap) throw Error(CKR_WRAPPING_KEY_TYPE_INCONSISTENT, "KEK cannot wrap");
+  // Modülün kendi CKA_WRAP_WITH_TRUSTED kontrolüne ek olarak köprü de güvenilmeyen KEK'i reddeder.
+  if (!kek.trusted) throw Error(CKR_KEY_NOT_WRAPPABLE, "KEK is not trusted");
+  std::lock_guard<std::mutex> lock(module_->mutex);
+  auto f = module_->f;
+  if (!f->C_WrapKey) throw Error(CKR_FUNCTION_NOT_SUPPORTED, "key wrapping");
+  const auto priv = private_key(key);
+  // Yalnızca taşınabilir olarak üretilmiş anahtarlar: CKA_EXTRACTABLE ve CKA_WRAP_WITH_TRUSTED.
+  if (!flag(priv, CKA_EXTRACTABLE, false) || !flag(priv, CKA_WRAP_WITH_TRUSTED, false))
+    throw Error(CKR_KEY_UNEXTRACTABLE, "key is not transportable");
+  const auto keks = find(CKO_SECRET_KEY, &kek.id);
+  if (keks.size() != 1) throw Error(CKR_WRAPPING_KEY_HANDLE_INVALID, "KEK missing or ambiguous");
+  CK_MECHANISM mechanism{CKM_AES_KEY_WRAP_PAD, nullptr, 0};
+  CK_ULONG size = 0;
+  check(f->C_WrapKey(session_, &mechanism, keks[0], priv, nullptr, &size), "C_WrapKey(size)");
+  if (!size || size > 1024 * 1024) throw Error(CKR_GENERAL_ERROR, "wrapped key length");
+  Bytes out(size);
+  check(f->C_WrapKey(session_, &mechanism, keks[0], priv, out.data(), &size), "C_WrapKey");
+  out.resize(size); return out;
+}
+// Adım 6: sarılmış özel anahtarı KEK ile token'da açar (C_UnwrapKey). Açık kısım
+// sarılmış veriyle birlikte gelir ve açılan özel anahtarla eşleştiği denetlenir:
+// RSA'da modülüs, EC'de eğri (EC noktası özel nesneden okunamaz; KSP imzayla denetler).
+Key Backend::unwrap(const Key& kek, const Bytes& wrapped, const ImportedKey& in) {
+  Bytes params, point; check_public(in, params, point);
+  if (kek.type != CKK_AES || !kek.can_unwrap) throw Error(CKR_UNWRAPPING_KEY_TYPE_INCONSISTENT, "KEK cannot unwrap");
+  if (!kek.trusted) throw Error(CKR_KEY_FUNCTION_NOT_PERMITTED, "KEK is not trusted");
+  if (wrapped.empty()) throw Error(CKR_WRAPPED_KEY_LEN_RANGE, "wrapped key");
+  std::lock_guard<std::mutex> lock(module_->mutex);
+  auto f = module_->f;
+  if (!f->C_UnwrapKey || !f->C_CreateObject || !f->C_DestroyObject || !f->C_GenerateRandom)
+    throw Error(CKR_FUNCTION_NOT_SUPPORTED, "key unwrapping");
+  const auto keks = find(CKO_SECRET_KEY, &kek.id);
+  if (keks.size() != 1) throw Error(CKR_UNWRAPPING_KEY_HANDLE_INVALID, "KEK missing or ambiguous");
+  const auto session = writer();
+  const auto id = new_id(session);
+  CK_OBJECT_CLASS priv_class = CKO_PRIVATE_KEY; CK_KEY_TYPE type = in.type;
+  CK_BBOOL yes = CK_TRUE, no = CK_FALSE;
+  CK_BBOOL sign = in.sign ? CK_TRUE : CK_FALSE, decrypt = in.decrypt ? CK_TRUE : CK_FALSE;
+  CK_BBOOL extractable = in.extractable ? CK_TRUE : CK_FALSE;
+  std::vector<CK_ATTRIBUTE> priv = {
+      {CKA_CLASS, &priv_class, sizeof priv_class}, {CKA_KEY_TYPE, &type, sizeof type}, {CKA_TOKEN, &yes, sizeof yes},
+      {CKA_PRIVATE, &yes, sizeof yes}, {CKA_SENSITIVE, &yes, sizeof yes}, {CKA_EXTRACTABLE, &extractable, sizeof extractable},
+      {CKA_ID, const_cast<unsigned char*>(id.data()), length(id.size())},
+      {CKA_LABEL, const_cast<char*>(in.label.data()), length(in.label.size())},
+      {CKA_SIGN, &sign, sizeof sign}, {CKA_DECRYPT, &decrypt, sizeof decrypt}, {CKA_UNWRAP, &no, sizeof no}};
+  if (in.extractable) priv.push_back({CKA_WRAP_WITH_TRUSTED, &yes, sizeof yes});
+  CK_MECHANISM mechanism{CKM_AES_KEY_WRAP_PAD, nullptr, 0};
+  CK_OBJECT_HANDLE priv_handle = CK_INVALID_HANDLE, pub_handle = CK_INVALID_HANDLE;
+  check(f->C_UnwrapKey(session, &mechanism, keks[0], const_cast<unsigned char*>(wrapped.data()), length(wrapped.size()),
+                       priv.data(), length(priv.size()), &priv_handle), "C_UnwrapKey");
+  try {
+    // Gelen açık kısım, açılan özel anahtarla aynı anahtara ait olmalı.
+    if (scalar<CK_KEY_TYPE>(attribute(priv_handle, CKA_KEY_TYPE)) != in.type) throw Error(CKR_WRAPPED_KEY_INVALID, "key type");
+    if (in.type == CKK_RSA) {
+      if (stripped(attribute(priv_handle, CKA_MODULUS)) != stripped(in.modulus)) throw Error(CKR_WRAPPED_KEY_INVALID, "RSA modulus");
+    } else if (attribute(priv_handle, CKA_EC_PARAMS) != params) {
+      throw Error(CKR_WRAPPED_KEY_INVALID, "EC curve");
+    }
+    pub_handle = create_public(session, id, in, params, point);
+    return describe(pub_handle);
+  } catch (...) {
+    f->C_DestroyObject(session, priv_handle);
+    if (pub_handle != CK_INVALID_HANDLE) f->C_DestroyObject(session, pub_handle);
+    throw;
+  }
 }
 // Anahtarın tek özel nesnesi (modül kilidi altında). Özel nesneler girişten önce
 // görünmeyebilir: bu durumda "yok" yerine "giriş gerekli" denir.

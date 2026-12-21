@@ -958,6 +958,44 @@ void wrap_tests() {
     NKey k; open_required(rsa_sign[0].name, k); DWORD n = 0;
     return refused(NCryptExportKey(k.h, kek.h, contract::wrap_blob, nullptr, nullptr, 0, &n, NCRYPT_SILENT_FLAG), "wrap");
   });
+  // Adım 6: bozulmuş taşıma verisi ve taşınan anahtarın yeniden taşınması.
+  auto wrap_key = [&](NCRYPT_KEY_HANDLE key, NCRYPT_KEY_HANDLE kek, Bytes& out) {
+    DWORD n = 0;
+    auto status = NCryptExportKey(key, kek, contract::wrap_blob, nullptr, nullptr, 0, &n, NCRYPT_SILENT_FLAG);
+    if (status) return status;
+    out.resize(n);
+    status = NCryptExportKey(key, kek, contract::wrap_blob, nullptr, out.data(), n, &n, NCRYPT_SILENT_FLAG);
+    if (!status) out.resize(n);
+    return status;
+  };
+  auto unwrap_key = [&](NCRYPT_KEY_HANDLE kek, const Bytes& wrapped, NameBuffer& label, NKey& k) {
+    return NCryptImportKey(provider, kek, contract::wrap_blob, &label.desc, &k.h, const_cast<PBYTE>(wrapped.data()),
+                           static_cast<DWORD>(wrapped.size()), NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG);
+  };
+  run("Wrap/Unwrap CKM_AES_KEY_WRAP_KWP", "Bozulmuş sarılmış veri reddedilmeli; token'da nesne kalmamalı", [&] {
+    need(transport[0]);
+    NKey kek; if (const auto opened = open_key(contract::trusted_kek, kek)) throw Missing("güvenilir KEK (e1) CNG'den açılamıyor: " + code(opened));
+    NKey k; open_required(transport[0].name, k);
+    Bytes wrapped; require_ok(wrap_key(k.h, kek.h, wrapped), "wrap");
+    wrapped[wrapped.size() - 5] ^= 1;  // sarılmış özel anahtarın içinde bir bit
+    Sweep sweep(*token); NKey unwrapped; NameBuffer label(unique_name(L"mt-unw-"));
+    const auto status = unwrap_key(kek.h, wrapped, label, unwrapped);
+    const auto left = sweep.added().size();
+    require(left == 0, "ret sonrası token'da " + std::to_string(left) + " nesne kaldı");
+    return refused(status, "bozulmuş sarılmış veri");
+  });
+  run("Wrap/Unwrap CKM_AES_KEY_WRAP_KWP", "Taşınan anahtar yeniden taşınamaz (açılan anahtar EXTRACTABLE=FALSE)", [&] {
+    need(transport[0]);
+    NKey kek; if (const auto opened = open_key(contract::trusted_kek, kek)) throw Missing("güvenilir KEK (e1) CNG'den açılamıyor: " + code(opened));
+    NKey k; open_required(transport[0].name, k);
+    Bytes wrapped; require_ok(wrap_key(k.h, kek.h, wrapped), "wrap");
+    Sweep sweep(*token); NKey unwrapped; NameBuffer label(unique_name(L"mt-unw-"));
+    require_ok(unwrap_key(kek.h, wrapped, label, unwrapped), "unwrap");
+    const auto pair = pair_from(sweep.added());
+    require(token->flag(pair.priv, CKA_EXTRACTABLE) == false, "açılan anahtarda CKA_EXTRACTABLE TRUE");
+    Bytes again;
+    return refused(wrap_key(unwrapped.h, kek.h, again), "açılan anahtarın yeniden wrap'i");
+  });
   run("Wrap/Unwrap CKM_AES_KEY_WRAP_KWP", "KEK olmadan özel anahtar dışa aktarma reddedilmeli", [&] {
     need(transport[0]);
     NKey k; open_required(transport[0].name, k); DWORD n = 0;

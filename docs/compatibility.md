@@ -54,7 +54,23 @@ from memory. Not supported: encrypted PKCS#8, RSA blobs without CRT values
 (`BCRYPT_RSAPRIVATE_BLOB`), ECDH keys, PKCS#8 EC keys without the public point, and legacy
 CAPI blobs.
 
-Not supported: private-key export, PKCS#1 v1.5 and raw RSA
+Key transport (wrap/unwrap): an AES secret key with CKA_WRAP or CKA_UNWRAP (a KEK) can be
+opened by its hex CKA_ID or unique CKA_LABEL; key pairs take precedence over secret keys with
+the same name. A KEK is only usable for wrapping: signing, encryption, public export and
+deletion through CNG are refused. NCryptExportKey with a KEK handle and
+`NCRYPT_PKCS8_PRIVATE_KEY_BLOB` wraps the private key in the token with
+CKM_AES_KEY_WRAP_PAD (RFC 5649, the PKCS#11 v2.40 equivalent of KWP). The key must have
+CKA_EXTRACTABLE=TRUE and CKA_WRAP_WITH_TRUSTED=TRUE, and the bridge itself also requires the
+KEK to have CKA_TRUSTED=TRUE. NCryptImportKey with a KEK handle unwraps it with C_UnwrapKey into
+a new pair: a new 16-byte CKA_ID, the given name, the source key's role, and
+CKA_EXTRACTABLE=FALSE (a transported key cannot be transported again). The transport blob is
+bridge-specific: "P11W", version 1, the role, the BCRYPT public key blob and the C_WrapKey
+output. C_UnwrapKey creates only the private object, and an EC point cannot be read from it,
+so the public key travels with the wrapped key. The unwrapped private key is checked
+against it: by modulus for RSA, and for EC by a test signature verified with the public key.
+A mismatch removes the unwrapped key.
+
+Not supported: plaintext private-key export, PKCS#1 v1.5 and raw RSA
 decryption, labeled OAEP, key agreement, context-specific authentication (CKA_ALWAYS_AUTHENTICATE),
 protected authentication paths, automatic token insertion/reconnect or provider
 change notifications. Unsupported operations fail explicitly; there is no private
