@@ -354,6 +354,15 @@ void need_oaep() {
   if (!token_oaep_sha2) throw Skip("token SHA-256 ile OAEP'i kabul etmiyor (" + token_oaep_note + "; örneğin SoftHSM 2.5 yalnızca SHA-1 "
                                    "kabul eder). Köprünün OAEP şifre çözmesi bu ortamda doğrulanamaz.");
 }
+// Şifre çözme ret satırlarının notu. Token SHA-2 OAEP'i desteklemediğinde olumlu şifre
+// çözme denenemez; ama bu satırlardaki ret token'a gitmeden köprünün kendi kontrolünden
+// gelir, bu yüzden "henüz desteklenmiyor" notu yanıltıcı olur.
+std::string decrypt_note() {
+  if (supports_decrypt) return {};
+  if (!token_oaep_sha2) return " (not: token SHA-2 OAEP'i desteklemediği için olumlu şifre çözme bu ortamda doğrulanamadı; "
+                               "bu ret köprünün kendi kontrolünden geliyor)";
+  return vacuous(false, "şifre çözme");
+}
 SECURITY_STATUS open_key(const std::wstring& name, NKey& k) {
   return NCryptOpenKey(provider, &k.h, name.c_str(), 0, NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG);
 }
@@ -613,7 +622,7 @@ void oaep_tests() {
     BCRYPT_OAEP_PADDING_INFO oaep{BCRYPT_SHA256_ALGORITHM, nullptr, 0};
     auto cipher = bcrypt_encrypt(export_public(k.h), &oaep, BCRYPT_PAD_OAEP, random_bytes(32));
     cipher.back() ^= 1;
-    Bytes out; return refused(decrypt(k.h, cipher, &oaep, NCRYPT_PAD_OAEP_FLAG, out), "bozulmuş şifreli metin") + vacuous(supports_decrypt, "şifre çözme");
+    Bytes out; return refused(decrypt(k.h, cipher, &oaep, NCRYPT_PAD_OAEP_FLAG, out), "bozulmuş şifreli metin") + decrypt_note();
   });
   run(group, "Kısa tampon: NTE_BUFFER_TOO_SMALL ve gerçek düz metin boyu", [&] {
     need(rsa_decrypt[0]); need_oaep(); NKey k; open_required(rsa_decrypt[0].name, k);
@@ -649,7 +658,7 @@ void role_tests() {
     BCRYPT_OAEP_PADDING_INFO oaep{BCRYPT_SHA256_ALGORITHM, nullptr, 0};
     const auto cipher = bcrypt_encrypt(blob, &oaep, BCRYPT_PAD_OAEP, random_bytes(32));
     Bytes out;
-    return refused(decrypt(k.h, cipher, &oaep, NCRYPT_PAD_OAEP_FLAG, out), "şifre çözme") + vacuous(supports_decrypt, "şifre çözme");
+    return refused(decrypt(k.h, cipher, &oaep, NCRYPT_PAD_OAEP_FLAG, out), "şifre çözme") + decrypt_note();
   });
   run("Rol ayrımı", "İmza anahtarının public kısmıyla şifreleme reddedilmeli (RSA-2048)", [&] {
     need(rsa_sign[0]);
@@ -1025,7 +1034,7 @@ void excluded_tests() {
     const auto blob = export_public(k.h);
     const auto cipher = bcrypt_encrypt(blob, bcrypt_padding, bcrypt_flags, random_bytes(size));
     Bytes out;
-    return refused(decrypt(k.h, cipher, ncrypt_padding, ncrypt_flags, out), "şifre çözme") + vacuous(supports_decrypt, "şifre çözme");
+    return refused(decrypt(k.h, cipher, ncrypt_padding, ncrypt_flags, out), "şifre çözme") + decrypt_note();
   };
   run(group, "PKCS#1 v1.5 ile şifre çözme (CKM_RSA_PKCS decrypt)", [&] {
     return refuse_decrypt(nullptr, BCRYPT_PAD_PKCS1, nullptr, NCRYPT_PAD_PKCS1_FLAG, 32);
@@ -1035,7 +1044,7 @@ void excluded_tests() {
     need(rsa_decrypt[0]); NKey k; open_required(rsa_decrypt[0].name, k);
     const auto cipher = bcrypt_encrypt(export_public(k.h), nullptr, BCRYPT_PAD_NONE, raw);
     Bytes out;
-    return refused(decrypt(k.h, cipher, nullptr, NCRYPT_NO_PADDING_FLAG, out), "şifre çözme") + vacuous(supports_decrypt, "şifre çözme");
+    return refused(decrypt(k.h, cipher, nullptr, NCRYPT_NO_PADDING_FLAG, out), "şifre çözme") + decrypt_note();
   });
   run(group, "SHA-1 ile OAEP şifre çözme", [&] {
     BCRYPT_OAEP_PADDING_INFO oaep{BCRYPT_SHA1_ALGORITHM, nullptr, 0};

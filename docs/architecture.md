@@ -24,6 +24,17 @@ hash/MGF and validates the salt bound; ECDSA returns fixed-width r||s unchanged.
 No private key is read, exported or used by software in the bridge. Public
 verification in Windows uses BCrypt with the exported public key only.
 
+Key management uses a read/write session that is opened only when it is needed.
+- Generation uses C_GenerateKeyPair; deletion uses C_DestroyObject.
+- RSA-OAEP decryption runs in the token.
+- Import parses the caller's PKCS#8 or BCRYPT blob and writes it with C_CreateObject.
+  The parsed material is wiped, and the key is never used in software.
+- Transport wraps and unwraps in the token with a trusted AES KEK
+  (CKM_AES_KEY_WRAP_PAD). Only the wrapped form leaves the token.
+
+New keys get a 16-byte CKA_ID from C_GenerateRandom, the CNG name as CKA_LABEL,
+CKA_SENSITIVE=TRUE and a single role.
+
 The portable algorithm registry remains a separately tested request/mechanism
 helper. The backend performs its own input and token capability checks at the
 I/O boundary. A registry capability is not evidence of token support.

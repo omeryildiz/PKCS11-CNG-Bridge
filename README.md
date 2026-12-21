@@ -70,7 +70,7 @@ prompt interactively. Silent callers must arrange login first.
 |---|---|
 | RSA PKCS#1 v1.5, PSS; ECDSA P-256/P-384/P-521 | Backend implemented; Linux SoftHSM tested |
 | SHA-256/384/512 digest signing | Implemented; independent OpenSSL verification |
-| CNG provider, key enumeration, signing, public export/verification | Implemented; Windows build/runtime pending |
+| CNG provider, key enumeration, signing, public export/verification | Implemented; Windows tested with SoftHSM (mechanism matrix) |
 | Registration and certificate association | Tools implemented; Windows verification pending |
 | Key generation (RSA 2048/3072/4096, P-256/384/521) and deletion | Implemented in the token (C_GenerateKeyPair, C_DestroyObject); Windows tested |
 | RSA-OAEP decryption (SHA-256/384/512, no label) | In the token (CKM_RSA_PKCS_OAEP); public-key encryption via BCrypt; not yet verified (SoftHSM 2.5 supports SHA-1 OAEP only) |
