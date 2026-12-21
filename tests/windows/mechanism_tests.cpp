@@ -91,6 +91,7 @@ std::string refused(SECURITY_STATUS status, const std::string& operation) {
 // corresponding positive feature exists; until then it is reported with a note.
 bool supports_generate = false, supports_decrypt = false, supports_encrypt = false;
 bool supports_wrap = false;
+bool supports_import = false;  // Adım 5: içe aktarma bu çalıştırmada çalıştı mı
 std::string vacuous(bool supported, const char* feature) {
   if (supported) return {};
   return std::string(" (not: ") + feature + " henüz desteklenmediği için bu ret kendiliğinden geliyor)";
@@ -840,6 +841,7 @@ void import_tests() {
         const auto& blob = pkcs8 ? soft.pkcs8 : soft.bcrypt_private;
         require_ok(NCryptImportKey(provider, 0, blob_type, &label.desc, &k.h, const_cast<PBYTE>(blob.data()), static_cast<DWORD>(blob.size()),
                                    NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG), "NCryptImportKey");
+        supports_import = true;
         auto detail = check_pair(pair_from(sweep.added()), c.type, c.bits, Role::Any, true);
         detail += "; " + sign_and_verify(k.h, c.type, c.bits, soft.public_blob);
         DWORD n = 0;
@@ -849,6 +851,63 @@ void import_tests() {
       });
     }
   }
+  // Adım 5: içe aktarılan anahtarın adı ve rolü; reddedilmesi gereken içerikler.
+  // Ret satırlarında token'da hiçbir nesne kalmadığı da kontrol edilir.
+  const std::string group = "İçe aktarma ayarları";
+  SoftKey p256; std::string p256_error;
+  try { make_soft_key(BCRYPT_ECDSA_P256_ALGORITHM, CKK_EC, 256, p256); } catch (const std::exception& e) { p256_error = e.what(); }
+  auto import = [&](const wchar_t* blob_type, const Bytes& blob, NCryptBufferDesc* params, NKey& k, DWORD extra) {
+    return NCryptImportKey(provider, 0, blob_type, params, &k.h, const_cast<PBYTE>(blob.data()), static_cast<DWORD>(blob.size()),
+                           NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG | extra);
+  };
+  auto refuse_import = [&](const wchar_t* blob_type, const Bytes& blob, bool named, const std::string& what) {
+    Sweep sweep(*token); NKey k; NameBuffer label(unique_name(L"mt-imp-"));
+    const auto status = import(blob_type, blob, named ? &label.desc : nullptr, k, 0);
+    const auto left = sweep.added().size();
+    require(left == 0, "ret sonrası token'da " + std::to_string(left) + " nesne kaldı");
+    return refused(status, what) + vacuous(supports_import, "içe aktarma");
+  };
+  run(group, "İçe aktarılan anahtar adıyla yeniden açılır; aynı adla ikinci içe aktarma NTE_EXISTS (P-256)", [&] {
+    if (!p256_error.empty()) throw Skip(p256_error);
+    Sweep sweep(*token); const auto name = unique_name(L"mt-imp-"); NameBuffer label(name);
+    NKey k; require_ok(import(BCRYPT_ECCPRIVATE_BLOB, p256.bcrypt_private, &label.desc, k, 0), "NCryptImportKey");
+    NKey again; open_required(name, again);
+    require(key_name(again.h) == name, "NCRYPT_NAME_PROPERTY içe aktarmada verilen ad değil");
+    const auto detail = sign_and_verify(again.h, CKK_EC, 256, p256.public_blob);
+    NameBuffer same(name); NKey duplicate;
+    const auto status = import(BCRYPT_ECCPRIVATE_BLOB, p256.bcrypt_private, &same.desc, duplicate, 0);
+    require(status == static_cast<SECURITY_STATUS>(NTE_EXISTS), "ikinci içe aktarma: beklenen NTE_EXISTS, gelen " + code(status));
+    return "adıyla açıldı, " + detail + "; ikinci içe aktarma: " + code(status);
+  });
+  run(group, "Adsız içe aktarma reddedilmeli (geçici anahtar yok)", [&] {
+    if (!p256_error.empty()) throw Skip(p256_error);
+    return refuse_import(BCRYPT_ECCPRIVATE_BLOB, p256.bcrypt_private, false, "adsız içe aktarma");
+  });
+  run(group, "Bozuk (yarıda kesilmiş) PKCS#8 reddedilmeli", [&] {
+    if (!p256_error.empty()) throw Skip(p256_error);
+    Bytes broken(p256.pkcs8.begin(), p256.pkcs8.begin() + static_cast<std::ptrdiff_t>(p256.pkcs8.size() / 2));
+    const auto result = refuse_import(NCRYPT_PKCS8_PRIVATE_KEY_BLOB, broken, true, "bozuk PKCS#8");
+    wipe(broken); return result;
+  });
+  run(group, "RSA-1024 içe aktarma reddedilmeli (liste 2048–4096 diyor)", [&] {
+    SoftKey small;
+    try { make_soft_key(BCRYPT_RSA_ALGORITHM, CKK_RSA, 1024, small); } catch (const std::exception& e) { throw Skip(e.what()); }
+    return refuse_import(BCRYPT_RSAFULLPRIVATE_BLOB, small.bcrypt_private, true, "RSA-1024 içe aktarma");
+  });
+  run(group, "NCRYPT_DO_NOT_FINALIZE_FLAG: rol FinalizeKey'den önce seçilir (RSA-2048 PKCS#8, şifre çözme)", [&] {
+    SoftKey rsa;
+    try { make_soft_key(BCRYPT_RSA_ALGORITHM, CKK_RSA, 2048, rsa); } catch (const std::exception& e) { throw Skip(e.what()); }
+    Sweep sweep(*token); NameBuffer label(unique_name(L"mt-imp-")); NKey k;
+    require_ok(import(NCRYPT_PKCS8_PRIVATE_KEY_BLOB, rsa.pkcs8, &label.desc, k, NCRYPT_DO_NOT_FINALIZE_FLAG), "NCryptImportKey");
+    require(sweep.added().empty(), "NCryptFinalizeKey'den önce token'da nesne oluştu");
+    DWORD usage = NCRYPT_ALLOW_DECRYPT_FLAG;
+    require_ok(NCryptSetProperty(k.h, NCRYPT_KEY_USAGE_PROPERTY, reinterpret_cast<PBYTE>(&usage), sizeof usage, NCRYPT_SILENT_FLAG),
+               "NCRYPT_KEY_USAGE_PROPERTY");
+    require_ok(NCryptFinalizeKey(k.h, NCRYPT_SILENT_FLAG), "NCryptFinalizeKey");
+    const auto detail = check_pair(pair_from(sweep.added()), CKK_RSA, 2048, Role::Decrypt, true);
+    require(key_usage(k.h) == NCRYPT_ALLOW_DECRYPT_FLAG, "NCRYPT_KEY_USAGE_PROPERTY şifre çözme değil");
+    return detail + "; rol: şifre çözme";
+  });
 }
 void delete_tests() {
   for (const CK_KEY_TYPE type : {CKK_RSA, CKK_EC})

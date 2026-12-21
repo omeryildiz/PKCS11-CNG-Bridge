@@ -23,6 +23,23 @@ template<class T> T scalar(const Bytes& b) {
   if (b.size() != sizeof(T)) throw Error(CKR_ATTRIBUTE_VALUE_INVALID, "attribute size");
   T result; std::memcpy(&result, b.data(), sizeof result); return result;
 }
+// Özel anahtar baytlarını siler; volatile, derleyicinin silmeyi atlamasını önler.
+void wipe(Bytes& b) {
+  volatile unsigned char* p = b.data();
+  for (std::size_t i = 0; i < b.size(); ++i) p[i] = 0;
+  b.clear();
+}
+// İşaretsiz büyük tamsayının bit sayısı (baştaki sıfır baytlar sayılmaz).
+unsigned bit_length(const Bytes& b) {
+  std::size_t i = 0; while (i < b.size() && b[i] == 0) ++i;
+  if (i == b.size()) return 0;
+  unsigned bits = static_cast<unsigned>((b.size() - i) * 8);
+  for (unsigned char top = b[i]; !(top & 0x80); top <<= 1) --bits;
+  return bits;
+}
+}
+ImportedKey::~ImportedKey() {
+  for (Bytes* b : {&private_exponent, &prime1, &prime2, &exponent1, &exponent2, &coefficient, &value}) wipe(*b);
 }
 Error::Error(CK_RV rv, const char* call) : std::runtime_error([&] {
   std::ostringstream s; s << call << " failed (CK_RV=0x" << std::hex << rv << ')'; return s.str();
@@ -280,6 +297,78 @@ Key Backend::generate(const KeySpec& spec) {
   check(f->C_GenerateKeyPair(session, &mechanism, pub.data(), length(pub.size()), priv.data(), length(priv.size()),
                              &pub_handle, &priv_handle), "C_GenerateKeyPair");
   // Üretilen anahtar köprünün kullanamayacağı bir durumdaysa token'da bırakılmaz.
+  try { return describe(pub_handle); }
+  catch (...) { f->C_DestroyObject(session, priv_handle); f->C_DestroyObject(session, pub_handle); throw; }
+}
+Key Backend::import(const ImportedKey& in) {
+  if (in.label.empty() || in.label.find('\0') != std::string::npos) throw Error(CKR_ARGUMENTS_BAD, "key label");
+  // Üretmedeki kurallar: tek rol; şifre çözme yalnızca RSA'da.
+  if (in.sign == in.decrypt || (in.decrypt && in.type != CKK_RSA)) throw Error(CKR_TEMPLATE_INCONSISTENT, "key role");
+  Bytes params, point;
+  if (in.type == CKK_RSA) {
+    const auto bits = bit_length(in.modulus);
+    if (bits != 2048 && bits != 3072 && bits != 4096) throw Error(CKR_KEY_SIZE_RANGE, "RSA key bits");
+    for (const Bytes* b : {&in.public_exponent, &in.private_exponent, &in.prime1, &in.prime2, &in.exponent1, &in.exponent2, &in.coefficient})
+      if (b->empty()) throw Error(CKR_TEMPLATE_INCOMPLETE, "RSA private key");
+  } else if (in.type == CKK_EC) {
+    if (in.bits == 256) params = unhex("06082a8648ce3d030107");
+    else if (in.bits == 384) params = unhex("06052b81040022");
+    else if (in.bits == 521) params = unhex("06052b81040023");
+    else throw Error(CKR_DOMAIN_PARAMS_INVALID, "EC curve");
+    const std::size_t n = (in.bits + 7) / 8;
+    if (in.ec_point.size() != 1 + 2 * n || in.ec_point[0] != 4) throw Error(CKR_ATTRIBUTE_VALUE_INVALID, "EC point");
+    if (in.value.empty() || in.value.size() > n) throw Error(CKR_ATTRIBUTE_VALUE_INVALID, "EC private value");
+    // CKA_EC_POINT, DER OCTET STRING içinde saklanır (describe ile aynı biçim).
+    point = {0x04};
+    if (in.ec_point.size() >= 128) point.push_back(0x81);
+    point.push_back(static_cast<unsigned char>(in.ec_point.size()));
+    point.insert(point.end(), in.ec_point.begin(), in.ec_point.end());
+  } else throw Error(CKR_KEY_TYPE_INCONSISTENT, "key type");
+  std::lock_guard<std::mutex> lock(module_->mutex);
+  auto f = module_->f;
+  if (!f->C_CreateObject || !f->C_DestroyObject || !f->C_GenerateRandom) throw Error(CKR_FUNCTION_NOT_SUPPORTED, "key import");
+  const auto session = writer();
+  const auto id = new_id(session);
+  CK_OBJECT_CLASS pub_class = CKO_PUBLIC_KEY, priv_class = CKO_PRIVATE_KEY; CK_KEY_TYPE type = in.type;
+  CK_BBOOL yes = CK_TRUE, no = CK_FALSE;
+  CK_BBOOL sign = in.sign ? CK_TRUE : CK_FALSE, decrypt = in.decrypt ? CK_TRUE : CK_FALSE;
+  CK_BBOOL extractable = in.extractable ? CK_TRUE : CK_FALSE;
+  auto* id_data = const_cast<unsigned char*>(id.data());
+  auto* label_data = const_cast<char*>(in.label.data());
+  auto ptr = [](const Bytes& b) { return const_cast<unsigned char*>(b.data()); };
+  std::vector<CK_ATTRIBUTE> pub = {
+      {CKA_CLASS, &pub_class, sizeof pub_class}, {CKA_KEY_TYPE, &type, sizeof type}, {CKA_TOKEN, &yes, sizeof yes},
+      {CKA_PRIVATE, &no, sizeof no}, {CKA_ID, id_data, length(id.size())}, {CKA_LABEL, label_data, length(in.label.size())},
+      {CKA_VERIFY, &sign, sizeof sign}, {CKA_ENCRYPT, &decrypt, sizeof decrypt}, {CKA_WRAP, &no, sizeof no}};
+  std::vector<CK_ATTRIBUTE> priv = {
+      {CKA_CLASS, &priv_class, sizeof priv_class}, {CKA_KEY_TYPE, &type, sizeof type}, {CKA_TOKEN, &yes, sizeof yes},
+      {CKA_PRIVATE, &yes, sizeof yes}, {CKA_SENSITIVE, &yes, sizeof yes}, {CKA_EXTRACTABLE, &extractable, sizeof extractable},
+      {CKA_ID, id_data, length(id.size())}, {CKA_LABEL, label_data, length(in.label.size())},
+      {CKA_SIGN, &sign, sizeof sign}, {CKA_DECRYPT, &decrypt, sizeof decrypt}, {CKA_UNWRAP, &no, sizeof no}};
+  if (in.extractable) priv.push_back({CKA_WRAP_WITH_TRUSTED, &yes, sizeof yes});
+  if (in.type == CKK_RSA) {
+    for (auto* list : {&pub, &priv}) {
+      list->push_back({CKA_MODULUS, ptr(in.modulus), length(in.modulus.size())});
+      list->push_back({CKA_PUBLIC_EXPONENT, ptr(in.public_exponent), length(in.public_exponent.size())});
+    }
+    priv.push_back({CKA_PRIVATE_EXPONENT, ptr(in.private_exponent), length(in.private_exponent.size())});
+    priv.push_back({CKA_PRIME_1, ptr(in.prime1), length(in.prime1.size())});
+    priv.push_back({CKA_PRIME_2, ptr(in.prime2), length(in.prime2.size())});
+    priv.push_back({CKA_EXPONENT_1, ptr(in.exponent1), length(in.exponent1.size())});
+    priv.push_back({CKA_EXPONENT_2, ptr(in.exponent2), length(in.exponent2.size())});
+    priv.push_back({CKA_COEFFICIENT, ptr(in.coefficient), length(in.coefficient.size())});
+  } else {
+    pub.push_back({CKA_EC_PARAMS, params.data(), length(params.size())});
+    pub.push_back({CKA_EC_POINT, point.data(), length(point.size())});
+    priv.push_back({CKA_EC_PARAMS, params.data(), length(params.size())});
+    priv.push_back({CKA_VALUE, ptr(in.value), length(in.value.size())});
+  }
+  // Önce özel nesne: giriş yoksa token'da hiçbir şey oluşmadan hata döner.
+  CK_OBJECT_HANDLE priv_handle = CK_INVALID_HANDLE, pub_handle = CK_INVALID_HANDLE;
+  check(f->C_CreateObject(session, priv.data(), length(priv.size()), &priv_handle), "C_CreateObject(private)");
+  const auto rv = f->C_CreateObject(session, pub.data(), length(pub.size()), &pub_handle);
+  if (rv != CKR_OK) { f->C_DestroyObject(session, priv_handle); throw Error(rv, "C_CreateObject(public)"); }
+  // Köprünün kullanamayacağı bir anahtar token'da bırakılmaz.
   try { return describe(pub_handle); }
   catch (...) { f->C_DestroyObject(session, priv_handle); f->C_DestroyObject(session, pub_handle); throw; }
 }

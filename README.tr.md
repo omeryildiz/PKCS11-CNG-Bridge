@@ -77,7 +77,11 @@ Windows kontrolleri [kullanım kılavuzunda](docs/usage.tr.md).
 - RSA-OAEP ile şifre çözme (SHA-256/384/512, MGF1 aynı özetle, etiketsiz) token'da
   yapılır; `NCryptEncrypt` yalnızca açık anahtarla (BCrypt) şifreler. İkisi de yalnızca
   şifre çözme rolündeki anahtarlarla çalışır.
-- Anahtar ithal etme, özel anahtar dışa aktarma, PKCS#1 v1.5 / dolgusuz RSA şifre
+- CNG üzerinden anahtar içe aktarma: şifrelenmemiş PKCS#8 (PFX içindeki anahtar),
+  `BCRYPT_RSAFULLPRIVATE_BLOB` ve `BCRYPT_ECCPRIVATE_BLOB`. Anahtar `C_CreateObject` ile
+  token'a yazılır: yeni 16 baytlık `CKA_ID`, `CKA_SENSITIVE=TRUE`, varsayılan olarak
+  dışarı taşınamaz ve imza rolü.
+- Özel anahtar dışa aktarma, PKCS#1 v1.5 / dolgusuz RSA şifre
   çözme ve anahtar anlaşması desteklenmez. `CKA_ALWAYS_AUTHENTICATE` ve PIN-pad akışları desteklenmez.
 
 [Uygulama adımları](IMPLEMENTATION_PLAN.md) · [Doğrulama sınırları](docs/compatibility.md)

@@ -37,6 +37,25 @@ struct KeySpec {
   // sarılarak dışarı taşınabilir; düz metin dışa aktarma hiçbir zaman yoktur.
   bool extractable = false;
 };
+// Dışarıdan getirilen anahtar çifti (Adım 5): blob'dan ayrıştırılmış alanlar.
+// Token'a C_CreateObject ile CKA_SENSITIVE=TRUE olarak yazılır; özel alanlar
+// nesne yok olurken bellekten silinir. Rol ve taşınabilirlik kuralları KeySpec
+// ile aynıdır.
+struct ImportedKey {
+  CK_KEY_TYPE type = CKK_RSA;
+  std::string label;
+  bool sign = true, decrypt = false, extractable = false;
+  // RSA: açık kısım ve özel kısım (CRT değerleri dahil), büyük uçlu (big-endian).
+  Bytes modulus, public_exponent;
+  Bytes private_exponent, prime1, prime2, exponent1, exponent2, coefficient;
+  // EC: eğri boyu (256/384/521), açık nokta (04 || X || Y) ve özel skaler.
+  unsigned bits = 0;
+  Bytes ec_point, value;
+  ImportedKey() = default;
+  ImportedKey(const ImportedKey&) = delete;
+  ImportedKey& operator=(const ImportedKey&) = delete;
+  ~ImportedKey();
+};
 struct Module;
 // A session owns no private-key material. Calls sharing a module are serialized.
 class Backend {
@@ -57,6 +76,9 @@ class Backend {
   // Anahtar çiftini token'da üretir: 16 baytlık rastgele CKA_ID (C_GenerateRandom),
   // CKA_SENSITIVE=TRUE ve istenen rol. Giriş yapılmış olmalıdır.
   Key generate(const KeySpec& spec);
+  // Dışarıdan getirilen anahtar çiftini token'a yazar (Adım 5): yeni 16 baytlık
+  // CKA_ID, CKA_SENSITIVE=TRUE, istenen rol. Giriş yapılmış olmalıdır.
+  Key import(const ImportedKey& key);
   // Anahtarın özel ve açık nesnesini token'dan siler. Giriş yapılmış olmalıdır.
   void destroy(const Key& key);
   Bytes certificate(const Bytes& id);

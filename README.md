@@ -74,7 +74,8 @@ prompt interactively. Silent callers must arrange login first.
 | Registration and certificate association | Tools implemented; Windows verification pending |
 | Key generation (RSA 2048/3072/4096, P-256/384/521) and deletion | Implemented in the token (C_GenerateKeyPair, C_DestroyObject); Windows tested |
 | RSA-OAEP decryption (SHA-256/384/512, no label) | In the token (CKM_RSA_PKCS_OAEP); public-key encryption via BCrypt; not yet verified (SoftHSM 2.5 supports SHA-1 OAEP only) |
-| Key import, PKCS#1 v1.5/raw RSA decryption, agreement, private export | Explicitly unsupported |
+| Key import (PKCS#8, BCRYPT RSA full/ECC private blobs) | Written to the token with C_CreateObject (CKA_SENSITIVE, not extractable by default); Windows tested |
+| PKCS#1 v1.5/raw RSA decryption, agreement, private export | Explicitly unsupported |
 | Always-authenticate keys, PIN pads, hotplug recovery | Unsupported |
 
 See [implementation steps](IMPLEMENTATION_PLAN.md), [architecture](docs/architecture.md),

@@ -27,3 +27,7 @@
 - RSA-OAEP decryption in the token (`NCryptDecrypt`, SHA-256/384/512, no label) and
   public-key OAEP encryption (`NCryptEncrypt`, BCrypt) for keys with the decryption role;
   the algorithm list reports asymmetric encryption for them. `bridge-cli` gained `decrypt`.
+- Key import through CNG (`NCryptImportKey`): PKCS#8, `BCRYPT_RSAFULLPRIVATE_BLOB` and
+  `BCRYPT_ECCPRIVATE_BLOB` are written to the token with `C_CreateObject` (new CKA_ID,
+  CKA_SENSITIVE, not extractable, signing role); `NCRYPT_DO_NOT_FINALIZE_FLAG` allows
+  choosing the role and export policy before `NCryptFinalizeKey`.

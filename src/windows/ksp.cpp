@@ -24,6 +24,9 @@ struct Pending {
   unsigned bits = 2048;
   DWORD usage = NCRYPT_ALLOW_SIGNING_FLAG;  // varsayılan rol: imza
   DWORD export_policy = 0;                  // varsayılan: dışarı taşınamaz
+  // Adım 5: NCRYPT_DO_NOT_FINALIZE_FLAG ile içe aktarılan anahtarın ayrıştırılmış
+  // içeriği. Boşsa FinalizeKey yeni anahtar üretir, doluysa bunu token'a yazar.
+  std::shared_ptr<pkcs11::ImportedKey> material;
 };
 struct Key { std::shared_ptr<Provider> provider; pkcs11::Key value; std::wstring name; std::optional<Pending> pending; };
 struct Enumeration { NCRYPT_PROV_HANDLE provider; std::vector<pkcs11::Key> keys; std::size_t next = 0; };
@@ -229,7 +232,8 @@ SECURITY_STATUS configure(Pending& pending, LPCWSTR property, PBYTE input, DWORD
   DWORD value; std::memcpy(&value, input, sizeof value);
   if (length) {
     // RSA: 2048/3072/4096. EC'de boyut eğriden gelir; yalnızca aynı değer kabul edilir.
-    const bool valid = pending.type == CKK_RSA ? value == 2048 || value == 3072 || value == 4096 : value == pending.bits;
+    // İçe aktarılan anahtarın boyu blob'dan gelir; değiştirilemez.
+    const bool valid = pending.type == CKK_RSA && !pending.material ? value == 2048 || value == 3072 || value == 4096 : value == pending.bits;
     if (!valid) return NTE_INVALID_PARAMETER;
     pending.bits = value;
   } else if (usage) {
@@ -438,6 +442,167 @@ SECURITY_STATUS WINAPI encrypt(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, PBYTE 
     *result = written; return ERROR_SUCCESS;
   });
 }
+// Adım 5: içe aktarma. Blob yalnızca ayrıştırılır ve token'a yazılır; anahtarla
+// yazılımda hiçbir işlem (imza, şifre çözme) yapılmaz.
+[[noreturn]] void bad_data() { throw static_cast<SECURITY_STATUS>(NTE_BAD_DATA); }
+// Blob'u sırayla okur; blob'un dışına taşan okuma bozuk veri sayılır.
+struct Reader {
+  const BYTE* p; std::size_t left;
+  Bytes take(std::size_t n) { if (n > left) bad_data(); Bytes b(p, p + n); p += n; left -= n; return b; }
+};
+// BCRYPT_RSAFULLPRIVATE_BLOB ya da BCRYPT_ECCPRIVATE_BLOB (ECDSA P-256/384/521).
+void read_bcrypt(const BYTE* data, std::size_t size, pkcs11::ImportedKey& out) {
+  Reader reader{data, size};
+  ULONG magic = 0;
+  if (size < sizeof magic) bad_data();
+  std::memcpy(&magic, data, sizeof magic);
+  if (magic == BCRYPT_RSAFULLPRIVATE_MAGIC) {
+    BCRYPT_RSAKEY_BLOB header{};
+    if (size < sizeof header) bad_data();
+    std::memcpy(&header, data, sizeof header); reader.take(sizeof header);
+    out.type = CKK_RSA;
+    // Sıra Windows belgesindeki gibidir: e, n, p, q, dP, dQ, qInv, d.
+    out.public_exponent = reader.take(header.cbPublicExp); out.modulus = reader.take(header.cbModulus);
+    out.prime1 = reader.take(header.cbPrime1); out.prime2 = reader.take(header.cbPrime2);
+    out.exponent1 = reader.take(header.cbPrime1); out.exponent2 = reader.take(header.cbPrime2);
+    out.coefficient = reader.take(header.cbPrime1); out.private_exponent = reader.take(header.cbModulus);
+  } else if (magic == BCRYPT_ECDSA_PRIVATE_P256_MAGIC || magic == BCRYPT_ECDSA_PRIVATE_P384_MAGIC || magic == BCRYPT_ECDSA_PRIVATE_P521_MAGIC) {
+    BCRYPT_ECCKEY_BLOB header{};
+    if (size < sizeof header) bad_data();
+    std::memcpy(&header, data, sizeof header); reader.take(sizeof header);
+    out.type = CKK_EC;
+    out.bits = magic == BCRYPT_ECDSA_PRIVATE_P256_MAGIC ? 256 : magic == BCRYPT_ECDSA_PRIVATE_P384_MAGIC ? 384 : 521;
+    if (header.cbKey != (out.bits + 7) / 8) bad_data();
+    const auto x = reader.take(header.cbKey), y = reader.take(header.cbKey);
+    out.ec_point = {4}; out.ec_point.insert(out.ec_point.end(), x.begin(), x.end()); out.ec_point.insert(out.ec_point.end(), y.begin(), y.end());
+    out.value = reader.take(header.cbKey);
+  } else if (magic == BCRYPT_RSAPRIVATE_MAGIC || magic == BCRYPT_ECDH_PRIVATE_P256_MAGIC ||
+             magic == BCRYPT_ECDH_PRIVATE_P384_MAGIC || magic == BCRYPT_ECDH_PRIVATE_P521_MAGIC) {
+    // CRT değerleri olmayan RSA ve ECDH anahtarları kapsam dışı.
+    throw static_cast<SECURITY_STATUS>(NTE_NOT_SUPPORTED);
+  } else bad_data();
+  if (reader.left) bad_data();  // blob'dan sonra fazladan bayt olmamalı
+}
+// CryptDecodeObjectEx çıktısı: özel anahtar içerdiği için serbest bırakılmadan önce silinir.
+struct Decoded {
+  void* p = nullptr; DWORD size = 0;
+  Decoded() = default; Decoded(const Decoded&) = delete; Decoded& operator=(const Decoded&) = delete;
+  ~Decoded() { if (p) { SecureZeroMemory(p, size); LocalFree(p); } }
+};
+void decode(LPCSTR type, const BYTE* data, DWORD size, Decoded& out) {
+  if (!CryptDecodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, type, data, size, CRYPT_DECODE_ALLOC_FLAG, nullptr, &out.p, &out.size))
+    bad_data();
+}
+// NCRYPT_PKCS8_PRIVATE_KEY_BLOB: şifrelenmemiş PKCS#8 (PFX içindeki anahtar bu biçimde gelir).
+void read_pkcs8(const BYTE* data, DWORD size, pkcs11::ImportedKey& out) {
+  Decoded outer; decode(PKCS_PRIVATE_KEY_INFO, data, size, outer);
+  const auto info = static_cast<const CRYPT_PRIVATE_KEY_INFO*>(outer.p);
+  const char* oid = info->Algorithm.pszObjId ? info->Algorithm.pszObjId : "";
+  if (std::strcmp(oid, szOID_RSA_RSA) == 0) {
+    // RSAPrivateKey, Windows'un çözücüsüyle CAPI PRIVATEKEYBLOB'a çevrilir. (CNG_RSA_PRIVATE_KEY_BLOB
+    // kullanılmaz: d ve CRT değerleri olmayan BCRYPT_RSAPRIVATE_BLOB veriyor.)
+    // Düzen: BLOBHEADER, RSAPUBKEY, n[bit/8], p, q, dP, dQ, qInv [her biri bit/16], d[bit/8];
+    // sayılar küçük uçludur (little-endian) ve büyük uçluya çevrilir.
+    Decoded inner; decode(PKCS_RSA_PRIVATE_KEY, info->PrivateKey.pbData, info->PrivateKey.cbData, inner);
+    const auto base = static_cast<const BYTE*>(inner.p);
+    const std::size_t header = sizeof(BLOBHEADER) + sizeof(RSAPUBKEY);
+    if (inner.size < header) bad_data();
+    RSAPUBKEY rsa{}; std::memcpy(&rsa, base + sizeof(BLOBHEADER), sizeof rsa);
+    if (rsa.magic != 0x32415352 /* "RSA2" */ || !rsa.bitlen || rsa.bitlen % 16) bad_data();
+    const std::size_t full = rsa.bitlen / 8, half = rsa.bitlen / 16;
+    Reader reader{base + header, inner.size - header};
+    auto field = [&](std::size_t n) { auto b = reader.take(n); std::reverse(b.begin(), b.end()); return b; };
+    out.type = CKK_RSA;
+    out.modulus = field(full); out.prime1 = field(half); out.prime2 = field(half);
+    out.exponent1 = field(half); out.exponent2 = field(half); out.coefficient = field(half);
+    out.private_exponent = field(full);
+    for (int shift = 24; shift >= 0; shift -= 8)
+      if (const auto byte = static_cast<unsigned char>(rsa.pubexp >> shift); byte || !out.public_exponent.empty()) out.public_exponent.push_back(byte);
+    if (out.public_exponent.empty()) bad_data();
+  } else if (std::strcmp(oid, szOID_ECC_PUBLIC_KEY) == 0) {
+    // Eğri, AlgorithmIdentifier parametresindeki OID'den (DER) okunur.
+    const Bytes params(info->Algorithm.Parameters.pbData, info->Algorithm.Parameters.pbData + info->Algorithm.Parameters.cbData);
+    const char* curve = nullptr;
+    if (params == pkcs11::unhex("06082a8648ce3d030107")) { out.bits = 256; curve = szOID_ECC_CURVE_P256; }
+    else if (params == pkcs11::unhex("06052b81040022")) { out.bits = 384; curve = szOID_ECC_CURVE_P384; }
+    else if (params == pkcs11::unhex("06052b81040023")) { out.bits = 521; curve = szOID_ECC_CURVE_P521; }
+    else throw static_cast<SECURITY_STATUS>(NTE_NOT_SUPPORTED);
+    Decoded inner; decode(X509_ECC_PRIVATE_KEY, info->PrivateKey.pbData, info->PrivateKey.cbData, inner);
+    const auto ecc = static_cast<const CRYPT_ECC_PRIVATE_KEY_INFO*>(inner.p);
+    // İç yapıda eğri de yazıyorsa dıştakiyle aynı olmalı.
+    if (ecc->szCurveOid && *ecc->szCurveOid && std::strcmp(ecc->szCurveOid, curve) != 0) bad_data();
+    // Açık nokta zorunlu: köprü açık anahtarı özel anahtardan hesaplamaz.
+    const std::size_t n = (out.bits + 7) / 8;
+    const auto& point = ecc->PublicKey;
+    if (point.cUnusedBits || point.cbData != 1 + 2 * n || point.pbData[0] != 4) bad_data();
+    if (!ecc->PrivateKey.cbData || ecc->PrivateKey.cbData > n) bad_data();
+    out.type = CKK_EC;
+    out.ec_point.assign(point.pbData, point.pbData + point.cbData);
+    out.value.assign(ecc->PrivateKey.pbData, ecc->PrivateKey.pbData + ecc->PrivateKey.cbData);
+  } else throw static_cast<SECURITY_STATUS>(NTE_NOT_SUPPORTED);
+}
+// NCRYPTBUFFER_PKCS_KEY_NAME: anahtarın CNG adı (L'\0' ile biten metin). Yoksa boş döner.
+std::wstring import_name(const NCryptBufferDesc* list) {
+  if (!list) return {};
+  if (list->ulVersion != NCRYPTBUFFER_VERSION || (list->cBuffers && !list->pBuffers)) throw static_cast<SECURITY_STATUS>(NTE_INVALID_PARAMETER);
+  for (ULONG i = 0; i < list->cBuffers; ++i) {
+    const auto& buffer = list->pBuffers[i];
+    if (buffer.BufferType != NCRYPTBUFFER_PKCS_KEY_NAME) continue;
+    if (!buffer.pvBuffer || buffer.cbBuffer < sizeof(wchar_t) || buffer.cbBuffer % sizeof(wchar_t))
+      throw static_cast<SECURITY_STATUS>(NTE_INVALID_PARAMETER);
+    const auto text = static_cast<const wchar_t*>(buffer.pvBuffer);
+    const auto end = std::find(text, text + buffer.cbBuffer / sizeof(wchar_t), L'\0');
+    if (end == text + buffer.cbBuffer / sizeof(wchar_t)) throw static_cast<SECURITY_STATUS>(NTE_INVALID_PARAMETER);
+    return std::wstring(text, end);
+  }
+  return {};
+}
+// Ayrıştırılmış anahtarı token'a yazar; giriş yoksa ve sessiz değilse PIN bir kez sorulur.
+pkcs11::Key store(Provider& p, const pkcs11::ImportedKey& material, DWORD f) {
+  try { return p.backend->import(material); }
+  catch (const pkcs11::Error& e) {
+    if (e.value != CKR_USER_NOT_LOGGED_IN || (f & NCRYPT_SILENT_FLAG)) throw;
+    prompt_login(p);
+    return p.backend->import(material);
+  }
+}
+SECURITY_STATUS WINAPI import_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE wrapping, LPCWSTR type, NCryptBufferDesc* parameters,
+    NCRYPT_KEY_HANDLE* out, PBYTE data, DWORD size, DWORD f) {
+  return call([&]() -> SECURITY_STATUS {
+    flags(f, NCRYPT_SILENT_FLAG | NCRYPT_MACHINE_KEY_FLAG | NCRYPT_DO_NOT_FINALIZE_FLAG);
+    if (!out) return NTE_INVALID_PARAMETER; *out = 0;
+    auto owner = provider(p);
+    if (!type || !data || !size) return NTE_INVALID_PARAMETER;
+    // Sarılmış (KEK ile şifreli) anahtar Adım 6'da gelecek.
+    if (wrapping) return NTE_NOT_SUPPORTED;
+    // Anahtar token'da kalıcı saklanır ve adıyla geri açılır: adsız (geçici) anahtar yok.
+    const auto name = import_name(parameters);
+    if (name.empty()) return NTE_NOT_SUPPORTED;
+    auto material = std::make_shared<pkcs11::ImportedKey>();
+    if (equal(type, NCRYPT_PKCS8_PRIVATE_KEY_BLOB)) read_pkcs8(data, size, *material);
+    else if (equal(type, BCRYPT_RSAFULLPRIVATE_BLOB) || equal(type, BCRYPT_ECCPRIVATE_BLOB) || equal(type, BCRYPT_PRIVATE_KEY_BLOB)) {
+      read_bcrypt(data, size, *material);
+      if ((equal(type, BCRYPT_RSAFULLPRIVATE_BLOB) && material->type != CKK_RSA) ||
+          (equal(type, BCRYPT_ECCPRIVATE_BLOB) && material->type != CKK_EC)) bad_data();
+    } else return NTE_NOT_SUPPORTED;  // açık anahtar, CRT'siz RSA, eski (CAPI) blob'lar
+    material->label = bridge::utf8(name);
+    if (owner->backend->name_taken(material->label)) return NTE_EXISTS;
+    Pending pending; pending.type = material->type; pending.material = material;
+    pkcs11::Key shape; shape.type = material->type;
+    if (material->type == CKK_RSA) {
+      shape.bits = static_cast<unsigned>(material->modulus.size() * 8);
+      for (std::size_t i = 0; i < material->modulus.size() && material->modulus[i] == 0; ++i) shape.bits -= 8;
+    } else shape.bits = material->bits;
+    pending.bits = shape.bits; pending.algorithm = algorithm(shape);
+    // NCRYPT_DO_NOT_FINALIZE_FLAG: rol ve dışa aktarma politikası NCryptFinalizeKey'den
+    // önce ayarlanabilir (PFX içe aktarma bu yolu kullanır). Varsayılan: imza, taşınamaz.
+    if (f & NCRYPT_DO_NOT_FINALIZE_FLAG) {
+      const auto h = handle(); keys.emplace(h, Key{owner, {}, name, pending}); *out = h; return ERROR_SUCCESS;
+    }
+    auto value = store(*owner, *material, f);
+    const auto h = handle(); keys.emplace(h, Key{owner, value, name}); *out = h; return ERROR_SUCCESS;
+  });
+}
 // Adım 3: anahtar üretme. Bu çağrı token'a dokunmaz; yalnızca bekleyen bir anahtar
 // tanıtıcısı açar. Asıl üretim NCryptFinalizeKey'de yapılır.
 SECURITY_STATUS WINAPI create_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE* out, LPCWSTR alg, LPCWSTR name, DWORD spec, DWORD f) {
@@ -468,6 +633,14 @@ SECURITY_STATUS WINAPI finalize_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, D
   return call([&]() -> SECURITY_STATUS {
     flags(f, NCRYPT_SILENT_FLAG | NCRYPT_NO_KEY_VALIDATION);
     auto& k = key(p, h); if (!k.pending) return NTE_BAD_KEY_STATE;
+    // Bekleyen içe aktarma: ayarlanan rol ve politika ile token'a yazılır.
+    if (k.pending->material) {
+      auto& material = *k.pending->material;
+      material.sign = k.pending->usage == NCRYPT_ALLOW_SIGNING_FLAG; material.decrypt = !material.sign;
+      material.extractable = k.pending->export_policy == NCRYPT_ALLOW_EXPORT_FLAG;
+      if (k.provider->backend->name_taken(material.label)) return NTE_EXISTS;
+      k.value = store(*k.provider, material, f); k.pending.reset(); return ERROR_SUCCESS;
+    }
     pkcs11::KeySpec spec;
     spec.type = k.pending->type; spec.bits = k.pending->bits; spec.label = bridge::utf8(k.name);
     spec.sign = k.pending->usage == NCRYPT_ALLOW_SIGNING_FLAG; spec.decrypt = !spec.sign;
@@ -514,9 +687,9 @@ NCRYPT_KEY_STORAGE_FUNCTION_TABLE make_table() {
   t.EnumKeys = enum_keys; t.EnumAlgorithms = enum_algorithms; t.IsAlgSupported = is_supported;
   t.ExportKey = export_key; t.SignHash = sign_hash; t.VerifySignature = verify_signature;
   t.CreatePersistedKey = create_key; t.FinalizeKey = finalize_key; t.DeleteKey = delete_key;
-  t.Encrypt = encrypt; t.Decrypt = decrypt;
+  t.Encrypt = encrypt; t.Decrypt = decrypt; t.ImportKey = import_key;
 #define UNSUPPORTED(field) t.field = &Unsupported<decltype(t.field)>::invoke
-  UNSUPPORTED(ImportKey); UNSUPPORTED(PromptUser); UNSUPPORTED(NotifyChangeKey); UNSUPPORTED(SecretAgreement); UNSUPPORTED(DeriveKey); UNSUPPORTED(FreeSecret);
+  UNSUPPORTED(PromptUser); UNSUPPORTED(NotifyChangeKey); UNSUPPORTED(SecretAgreement); UNSUPPORTED(DeriveKey); UNSUPPORTED(FreeSecret);
 #undef UNSUPPORTED
   return t;
 }

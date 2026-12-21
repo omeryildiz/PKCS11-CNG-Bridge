@@ -27,7 +27,8 @@ int wmain(int argc, wchar_t** argv) {
     require(table->CreatePersistedKey(0, &key, BCRYPT_RSA_ALGORITHM, L"no-create", 0, 0) == NTE_INVALID_HANDLE && !key);
     require(table->FinalizeKey(0, 0, 0) == NTE_INVALID_HANDLE);
     require(table->DeleteKey(0, 0, 0) == NTE_INVALID_HANDLE);
-    require(table->ImportKey(0, 0, BCRYPT_RSAPRIVATE_BLOB, nullptr, &key, nullptr, 0, 0) == NTE_NOT_SUPPORTED);
+    key = 1;
+    require(table->ImportKey(0, 0, BCRYPT_RSAPRIVATE_BLOB, nullptr, &key, nullptr, 0, 0) == NTE_INVALID_HANDLE && !key);
     std::cout << "Official CPDK function table, error boundaries and unsupported operations passed\n";
     FreeLibrary(module); return 0;
   } catch (const std::exception& e) { std::cerr << e.what() << '\n'; FreeLibrary(module); return 1; }

@@ -42,7 +42,19 @@ build) accepts CKM_RSA_PKCS_OAEP only with SHA-1, so OAEP decryption cannot be v
 with it: the mechanism matrix and the SoftHSM test probe the token first and report the
 OAEP rows as skipped instead of failed. Verify OAEP on a module that supports SHA-2 OAEP.
 
-Not supported: key import, private-key export, PKCS#1 v1.5 and raw RSA
+Key import (NCryptImportKey) accepts unencrypted PKCS#8 (`NCRYPT_PKCS8_PRIVATE_KEY_BLOB`,
+the form a PFX key arrives in), `BCRYPT_RSAFULLPRIVATE_BLOB` and `BCRYPT_ECCPRIVATE_BLOB`
+(ECDSA P-256/384/521); RSA must be 2048–4096 bits. The CNG name comes from
+`NCRYPTBUFFER_PKCS_KEY_NAME` and is required; a taken name gives NTE_EXISTS. The blob is
+only parsed (with the Windows ASN.1 decoder for PKCS#8) and written to the token with
+C_CreateObject: a new 16-byte CKA_ID, CKA_SENSITIVE=TRUE, CKA_EXTRACTABLE=FALSE and the
+signing role. With `NCRYPT_DO_NOT_FINALIZE_FLAG` the role and export policy can be set
+before NCryptFinalizeKey, with the same rules as generation. Parsed key material is wiped
+from memory. Not supported: encrypted PKCS#8, RSA blobs without CRT values
+(`BCRYPT_RSAPRIVATE_BLOB`), ECDH keys, PKCS#8 EC keys without the public point, and legacy
+CAPI blobs.
+
+Not supported: private-key export, PKCS#1 v1.5 and raw RSA
 decryption, labeled OAEP, key agreement, context-specific authentication (CKA_ALWAYS_AUTHENTICATE),
 protected authentication paths, automatic token insertion/reconnect or provider
 change notifications. Unsupported operations fail explicitly; there is no private
