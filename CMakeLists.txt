@@ -95,6 +95,13 @@ if(PKCS11_CNG_BUILD_KSP)
   target_include_directories(bridge-cng-test PRIVATE src/windows)
   target_compile_definitions(bridge-cng-test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(bridge-cng-test PRIVATE bcrypt ncrypt)
+  # Mechanism acceptance matrix: needs an installed provider and a provisioned token,
+  # so it is run manually (docs/windows-testing.md), not by CTest.
+  add_executable(bridge-mechanism-tests tests/windows/mechanism_tests.cpp)
+  target_include_directories(bridge-mechanism-tests PRIVATE src/windows)
+  target_compile_definitions(bridge-mechanism-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(bridge-mechanism-tests PRIVATE /W4 /permissive- /EHsc /utf-8)
+  target_link_libraries(bridge-mechanism-tests PRIVATE pkcs11_bridge bcrypt ncrypt advapi32)
   if(PKCS11_CNG_BUILD_TESTS)
     add_test(NAME bridge_register_exports COMMAND bridge-register --check)
     add_executable(ksp_abi_tests tests/windows/abi_tests.cpp)
