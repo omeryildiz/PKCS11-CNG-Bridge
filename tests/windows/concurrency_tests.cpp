@@ -11,11 +11,12 @@
 // (özellik okuma, kapatma) beklemeden tamamlanır. Her böyle çağrı 5 saniyelik süre sınırıyla
 // yapılır; dönmezse bekleyenler serbest bırakılır ve satır KALDI olur (test asılı kalmaz).
 //
-// PIN etkileşimli konsoldan, ekrana yazılmadan okunur; hiçbir yere yazılmaz. İlk iki
+// PIN etkileşimli konsoldan, ekrana yazılmadan okunur; hiçbir yere yazılmaz. İlk üç
 // senaryo bilerek PIN penceresi açar ve pencereyi kendisi kapatır (iptal); PIN girmeyin.
 #include "common.h"
 #include <ncrypt_provider.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cwctype>
 #include <filesystem>
@@ -48,6 +49,9 @@ std::string code(long status) {
   return s.str();
 }
 void require(bool condition, const std::string& what) { if (!condition) throw Failure(what); }
+// PIN penceresi açılmazsa en olası sebep: önceki bir test penceresine PIN girildi ve token'a giriş yapıldı.
+const char* const no_dialog_message = "PIN penceresi 10 saniyede açılmadı: token'a zaten giriş yapılmış. Önceki bir PIN "
+                                      "penceresine PIN girilmiş olabilir; pencerelere dokunmadan testi tekrar çalıştırın";
 void expect(SECURITY_STATUS actual, SECURITY_STATUS expected, const std::string& what) {
   if (actual != expected) throw Failure(what + ": beklenen " + code(expected) + ", gelen " + code(actual));
 }
@@ -182,7 +186,7 @@ void pin_dialog_test() {
     // Pencerenin açılması, imzanın PIN beklediğinin kesin işaretidir.
     HWND window = nullptr;
     for (int i = 0; i < 100 && !(window = dialog()); ++i) Sleep(100);
-    require(window != nullptr, "PIN penceresi 10 saniyede açılmadı (token zaten giriş yapılmış olabilir)");
+    require(window != nullptr, no_dialog_message);
     expect(within("anahtar özelliği okuma", [&] { return key_length(p, other); }), ERROR_SUCCESS, "anahtar özelliği okuma");
     expect(within("yeni sağlayıcı açma", [] {
       NCRYPT_PROV_HANDLE q = 0; const auto s = ksp->OpenProvider(&q, bridge::provider_name, 0);
@@ -220,7 +224,7 @@ void shared_pin_dialog_test() {
     Background first([&] { return sign(p, k1, hash1, signature1, 0); });
     HWND window = nullptr;
     for (int i = 0; i < 100 && !(window = dialog()); ++i) Sleep(100);
-    require(window != nullptr, "PIN penceresi 10 saniyede açılmadı (token zaten giriş yapılmış olabilir)");
+    require(window != nullptr, no_dialog_message);
     Background second([&] { return sign(p, k2, hash2, signature2, 0); });
     // İkinci thread kendi penceresini açmamalı: 2 saniye boyunca en çok 1 pencere görünmeli.
     int most = count_dialogs();
@@ -244,6 +248,92 @@ void shared_pin_dialog_test() {
     expect(first_status, NTE_USER_CANCELLED, "pencereyi açan thread");
     expect(second_status, NTE_USER_CANCELLED, "bekleyen thread");
     return std::string("tek pencere açıldı; pencere kapatılınca iki thread de NTE_USER_CANCELLED aldı");
+  });
+}
+
+// Kendini bekleme testi için: PIN penceresini açan thread'in "telefonu". Ekranda görünmeyen bu
+// pencere, PIN penceresi açıkken de aynı thread'de mesaj alır. Mesaj gelince aynı thread
+// köprüden ikinci kez (sessiz olmayan) imza ister; bu da PIN gerektirir.
+constexpr UINT reenter_message = WM_APP + 1;
+struct Reentry {
+  NCRYPT_PROV_HANDLE provider = 0; NCRYPT_KEY_HANDLE key = 0;
+  std::atomic<bool> entered{false};         // mesaj aynı thread'de işlenmeye başladı mı
+  std::promise<SECURITY_STATUS> result;     // ikinci isteğin sonucu
+};
+Reentry* reentry = nullptr;
+std::atomic<HWND> phone{nullptr};
+LRESULT CALLBACK phone_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message == reenter_message && reentry) {
+    reentry->entered = true;
+    try { auto hash = random_bytes(32); Bytes signature; reentry->result.set_value(sign(reentry->provider, reentry->key, hash, signature, 0)); }
+    catch (...) { reentry->result.set_value(NTE_INTERNAL_ERROR); }  // istisna pencere işlevinden dışarı çıkmamalı
+    return 0;
+  }
+  return DefWindowProcW(window, message, wparam, lparam);
+}
+
+// PIN penceresini açan thread, pencere açıkken tekrar PIN isterse kendi penceresini beklemeden
+// NTE_UI_REQUIRED almalı; ilk imza ve pencere normal devam etmeli. Önlem bozulursa thread
+// kendini bekleyip takılır: bu durumda test satırı yazıp programı kendisi kapatır.
+void reentrant_pin_test() {
+  run("PIN penceresini açan thread tekrar PIN isterse kendini beklemez", [] {
+    const auto p = open_provider(); const auto k1 = open_key(p, sign_key); const auto k2 = open_key(p, sign_key);
+    unblock = [] { if (HWND w = FindWindowW(nullptr, bridge::provider_name)) PostMessageW(w, WM_CLOSE, 0, 0); };
+    Reentry state; state.provider = p; state.key = k2; reentry = &state;
+    struct Clear { ~Clear() { reentry = nullptr; } } clear;  // hata yolunda da eski işaretçi kalmasın
+    auto second = state.result.get_future();
+    auto hash = random_bytes(32); Bytes signature;
+    Background signer([&] {
+      WNDCLASSW type{}; type.lpfnWndProc = phone_proc; type.hInstance = GetModuleHandleW(nullptr); type.lpszClassName = L"bridge-ct-phone";
+      RegisterClassW(&type);
+      HWND window = CreateWindowExW(0, type.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, type.hInstance, nullptr);
+      phone = window;
+      const auto status = sign(p, k1, hash, signature, 0);  // sessiz değil: PIN penceresi açılır
+      phone = nullptr; if (window) DestroyWindow(window);
+      return status;
+    });
+    HWND dialog = nullptr;
+    for (int i = 0; i < 100 && !(dialog = FindWindowW(nullptr, bridge::provider_name)); ++i) Sleep(100);
+    require(dialog != nullptr, no_dialog_message);
+    require(phone.load() != nullptr, "görünmez pencere oluşturulamadı");
+    PostMessageW(phone.load(), reenter_message, 0, 0);
+    if (second.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+      if (state.entered) {
+        // Thread kendi penceresini bekliyor; dışarıdan kurtarılamaz.
+        std::cout << "[KALDI] PIN penceresini açan thread tekrar PIN isterse kendini beklemez - "
+                     "thread kendi PIN penceresini bekleyip takıldı; program kapatılıyor" << std::endl;
+        ExitProcess(1);
+      }
+      throw Failure("ikinci istek PIN penceresi açıkken aynı thread'de işlenmedi (test kurulamadı)");
+    }
+    const auto second_status = second.get();
+    const int dialogs = count_dialogs();
+    PostMessageW(dialog, WM_CLOSE, 0, 0);
+    const auto first_status = signer.finish();
+    reentry = nullptr;
+    ksp->FreeKey(p, k1); ksp->FreeKey(p, k2); ksp->FreeProvider(p);
+    expect(second_status, NTE_UI_REQUIRED, "aynı thread'den ikinci PIN isteği");
+    require(dialogs == 1, "ikinci istek yeni bir PIN penceresi açtı (" + std::to_string(dialogs) + " pencere)");
+    expect(first_status, NTE_USER_CANCELLED, "ilk imza (pencere kapatıldı)");
+    return std::string("ikinci istek beklemeden NTE_UI_REQUIRED aldı, yeni pencere açılmadı; "
+                       "ilk imza pencere kapatılınca NTE_USER_CANCELLED");
+  });
+}
+
+// Sağlayıcı önce kapatılsa da anahtar tanıtıcısı (doğru sahiple) serbest bırakılabilmeli;
+// eskiden tabloda sonsuza dek kalıyordu. Yanlış sahiple serbest bırakma reddedilmeli.
+void free_after_provider_test() {
+  run("Sağlayıcı önce kapatılsa da anahtar serbest bırakılabilir", [] {
+    const auto p = open_provider(); const auto k = open_key(p, sign_key);
+    expect(ksp->FreeProvider(p), ERROR_SUCCESS, "sağlayıcıyı kapatma");
+    expect(key_length(p, k), NTE_INVALID_HANDLE, "sağlayıcısı kapanmış anahtarı kullanma");
+    expect(ksp->FreeKey(p, k), ERROR_SUCCESS, "sağlayıcı kapandıktan sonra anahtarı serbest bırakma");
+    expect(ksp->FreeKey(p, k), NTE_INVALID_HANDLE, "aynı anahtarı ikinci kez serbest bırakma");
+    const auto q = open_provider(); const auto other = open_key(q, sign_key);
+    expect(ksp->FreeKey(p, other), NTE_INVALID_HANDLE, "başka sağlayıcının anahtarını serbest bırakma");
+    expect(ksp->FreeKey(q, other), ERROR_SUCCESS, "anahtarı kendi sağlayıcısıyla serbest bırakma");
+    expect(ksp->FreeProvider(q), ERROR_SUCCESS, "ikinci sağlayıcıyı kapatma");
+    return std::string("sağlayıcı kapandıktan sonra anahtar serbest bırakıldı; ikinci kez ve yanlış sahiple NTE_INVALID_HANDLE");
   });
 }
 
@@ -416,8 +506,11 @@ int wmain(int argc, wchar_t** argv) {
     gate.entries = reinterpret_cast<long (*)()>(GetProcAddress(shim, "gate_entries"));
     if (!gate.arm || !gate.wait || !gate.release || !gate.entries) { std::cerr << "kapı fonksiyonları bulunamadı\n"; return 1; }
 
-    pin_dialog_test();         // bu ikisi giriş yapılmadan önce çalışmalı
+    // Pencereye PIN girilirse token'a giriş yapılır ve sonraki pencere senaryoları kurulamaz.
+    std::cout << "\n*** Şimdi 3 kez PIN penceresi açılıp KENDİLİĞİNDEN kapanacak. PENCERELERE PIN YAZMAYIN. ***\n" << std::endl;
+    pin_dialog_test();         // bu üçü giriş yapılmadan önce çalışmalı
     shared_pin_dialog_test();
+    reentrant_pin_test();
     {
       std::wstring wide = bridge::wide(pin.text);
       const auto status = ksp->SetProviderProperty(anchor, NCRYPT_PIN_PROPERTY, reinterpret_cast<PBYTE>(wide.data()),
@@ -429,6 +522,7 @@ int wmain(int argc, wchar_t** argv) {
     same_name_test();
     close_during_open_test();
     enumeration_test();
+    free_after_provider_test();
     parallel_sign_test();
     unblock = nullptr;
     ksp->FreeProvider(anchor);

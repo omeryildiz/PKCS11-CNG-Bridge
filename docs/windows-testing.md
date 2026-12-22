@@ -113,6 +113,12 @@ test releases the waiting call and reports `KALDI`. The checks are:
   closes it itself. Do not type a PIN into it.
 - Two threads that need the PIN at the same time see one dialog. When it is
   closed, both get NTE_USER_CANCELLED.
+- The thread that opened the dialog asks for the PIN again, through a message to
+  a hidden window on that thread. It gets NTE_UI_REQUIRED at once instead of
+  waiting on its own dialog. If it hangs, the test prints `KALDI` and exits,
+  because the hung thread cannot be released from outside.
+- A key handle can be freed after its provider handle. A second free, or a free
+  with another provider handle, gets NTE_INVALID_HANDLE.
 - A provider or key can be freed while a signature is in progress. The
   signature still completes and verifies.
 - Two concurrent generations with the same name reach the token once. The other
