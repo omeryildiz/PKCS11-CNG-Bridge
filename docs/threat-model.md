@@ -16,6 +16,10 @@ remain the caller's responsibility. C++/OS memory behavior is not a guarantee
 against process-memory access by privileged code. PKCS#11 login is token-wide
 within a process; this is not per-handle isolation. Bridge sessions never issue
 C_Logout that would disrupt other callers. Wrong PINs are not automatically retried.
+Concurrent PIN requests in one process share a single dialog. Threads that ask
+while it is open wait for its result and get the same outcome, so one wrong PIN
+costs one attempt. A thread that asks again while its own dialog is open gets
+NTE_UI_REQUIRED instead of waiting on itself.
 
 Calls to one module are serialized. KSP handle tables are locked only for short
 lookups and updates, and each operation keeps its provider and key alive until it

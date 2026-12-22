@@ -11,8 +11,8 @@
 // (özellik okuma, kapatma) beklemeden tamamlanır. Her böyle çağrı 5 saniyelik süre sınırıyla
 // yapılır; dönmezse bekleyenler serbest bırakılır ve satır KALDI olur (test asılı kalmaz).
 //
-// PIN etkileşimli konsoldan, ekrana yazılmadan okunur; hiçbir yere yazılmaz. İlk senaryo
-// bilerek PIN penceresi açar ve pencereyi kendisi kapatır (iptal); PIN girmeyin.
+// PIN etkileşimli konsoldan, ekrana yazılmadan okunur; hiçbir yere yazılmaz. İlk iki
+// senaryo bilerek PIN penceresi açar ve pencereyi kendisi kapatır (iptal); PIN girmeyin.
 #include "common.h"
 #include <ncrypt_provider.h>
 #include <algorithm>
@@ -198,6 +198,55 @@ void pin_dialog_test() {
   });
 }
 
+// Ekrandaki köprü PIN pencerelerinin sayısı.
+int count_dialogs() {
+  int count = 0;
+  EnumWindows([](HWND w, LPARAM data) -> BOOL {
+    wchar_t title[128]{};
+    if (IsWindowVisible(w) && GetWindowTextW(w, title, 128) && std::wstring(title) == bridge::provider_name) ++*reinterpret_cast<int*>(data);
+    return TRUE;
+  }, reinterpret_cast<LPARAM>(&count));
+  return count;
+}
+
+// İki thread aynı anda PIN isterse tek pencere açılır; ikinci thread kendi penceresini
+// açmadan onun sonucunu bekler. Pencere kapatılınca (iptal) ikisi de NTE_USER_CANCELLED alır.
+void shared_pin_dialog_test() {
+  run("Aynı anda PIN isteyen iki thread tek pencere görür", [] {
+    const auto p = open_provider(); const auto k1 = open_key(p, sign_key); const auto k2 = open_key(p, sign_key);
+    auto dialog = [] { return FindWindowW(nullptr, bridge::provider_name); };
+    unblock = [] { if (HWND w = FindWindowW(nullptr, bridge::provider_name)) PostMessageW(w, WM_CLOSE, 0, 0); };
+    auto hash1 = random_bytes(32), hash2 = random_bytes(32); Bytes signature1, signature2;
+    Background first([&] { return sign(p, k1, hash1, signature1, 0); });
+    HWND window = nullptr;
+    for (int i = 0; i < 100 && !(window = dialog()); ++i) Sleep(100);
+    require(window != nullptr, "PIN penceresi 10 saniyede açılmadı (token zaten giriş yapılmış olabilir)");
+    Background second([&] { return sign(p, k2, hash2, signature2, 0); });
+    // İkinci thread kendi penceresini açmamalı: 2 saniye boyunca en çok 1 pencere görünmeli.
+    int most = count_dialogs();
+    for (int i = 0; i < 20; ++i) { Sleep(100); most = std::max(most, count_dialogs()); }
+    PostMessageW(window, WM_CLOSE, 0, 0);
+    const auto first_status = first.finish();
+    // İlk pencere kapandıktan sonra ikinci thread yeni pencere açarsa o da sayılır ve kapatılır.
+    int extra = 0;
+    for (int i = 0; i < 100 && second.result.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready; ++i)
+      if (HWND w = dialog()) { ++extra; PostMessageW(w, WM_CLOSE, 0, 0); }
+    const auto second_status = second.finish();
+    ksp->FreeKey(p, k1); ksp->FreeKey(p, k2); ksp->FreeProvider(p);
+    require(most == 1 && extra == 0, "ikinci thread kendi PIN penceresini açtı (aynı anda en çok " + std::to_string(most) +
+                                     " pencere, sonradan " + std::to_string(extra) + " pencere)");
+    // Pencereye doğru PIN girilirse ikisi de aynı girişle devam etmeli; pencere kapatılırsa
+    // ikisi de iptal almalı. Her iki durumda da sonuç ortaktır.
+    if (first_status == ERROR_SUCCESS) {
+      expect(second_status, ERROR_SUCCESS, "bekleyen thread (pencereye PIN girildi)");
+      return std::string("tek pencere açıldı; pencereye PIN girildi ve iki thread de aynı girişle imzaladı");
+    }
+    expect(first_status, NTE_USER_CANCELLED, "pencereyi açan thread");
+    expect(second_status, NTE_USER_CANCELLED, "bekleyen thread");
+    return std::string("tek pencere açıldı; pencere kapatılınca iki thread de NTE_USER_CANCELLED aldı");
+  });
+}
+
 // İmza token'da kapıda beklerken: tanıtıcılar okunabilir ve kapatılabilir; başlamış imza
 // kendi referansıyla doğru biter (erken C_CloseSession ya da serbest bırakılmış bellek yok).
 void slow_sign_test() {
@@ -367,7 +416,8 @@ int wmain(int argc, wchar_t** argv) {
     gate.entries = reinterpret_cast<long (*)()>(GetProcAddress(shim, "gate_entries"));
     if (!gate.arm || !gate.wait || !gate.release || !gate.entries) { std::cerr << "kapı fonksiyonları bulunamadı\n"; return 1; }
 
-    pin_dialog_test();  // giriş yapılmadan önce çalışmalı
+    pin_dialog_test();         // bu ikisi giriş yapılmadan önce çalışmalı
+    shared_pin_dialog_test();
     {
       std::wstring wide = bridge::wide(pin.text);
       const auto status = ksp->SetProviderProperty(anchor, NCRYPT_PIN_PROPERTY, reinterpret_cast<PBYTE>(wide.data()),

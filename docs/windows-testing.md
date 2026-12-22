@@ -111,6 +111,8 @@ test releases the waiting call and reports `KALDI`. The checks are:
 
 - Opening a PIN dialog does not hold any lock. The test opens the dialog and
   closes it itself. Do not type a PIN into it.
+- Two threads that need the PIN at the same time see one dialog. When it is
+  closed, both get NTE_USER_CANCELLED.
 - A provider or key can be freed while a signature is in progress. The
   signature still completes and verifies.
 - Two concurrent generations with the same name reach the token once. The other

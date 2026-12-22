@@ -4,6 +4,7 @@
 #include <wincred.h>
 #include "pkcs11/backend.h"
 #include <algorithm>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -464,7 +465,7 @@ SignParameters parameters(const pkcs11::Key& k, void* info, DWORD size, DWORD f)
   if (result.padding == "PSS" && result.salt > (k.bits - 1 + 7) / 8 - size - 2) throw static_cast<SECURITY_STATUS>(NTE_INVALID_PARAMETER);
   return result;
 }
-void prompt_login(Provider& p) {
+void show_pin_dialog(Provider& p) {
   struct Secret {
     wchar_t username[CREDUI_MAX_USERNAME_LENGTH + 1] = L"Token PIN";
     wchar_t password[CREDUI_MAX_PASSWORD_LENGTH + 1]{};
@@ -480,6 +481,54 @@ void prompt_login(Provider& p) {
   if (rc == ERROR_CANCELLED) throw static_cast<SECURITY_STATUS>(NTE_USER_CANCELLED);
   if (rc != ERROR_SUCCESS) throw static_cast<SECURITY_STATUS>(NTE_INTERNAL_ERROR);
   secret.pin = bridge::utf8(secret.password); p.backend->login(secret.pin);
+}
+// Thread güvenliği: aynı anda PIN isteyen thread'ler için tek pencere. Köprü prosesteki
+// tek yapılandırılmış token'a bağlanır ve giriş token geneli için geçerlidir; bu yüzden
+// koordinasyon proses geneli yapılır.
+// - Pencere açıkken PIN isteyen diğer thread'ler kendi pencerelerini açmaz; bu pencerenin
+//   sonucunu bekler. Başarılıysa işlemlerini yeniden dener; iptal ya da yanlış PIN ise aynı
+//   hatayı alır (yanlış PIN deneme hakları fazladan harcanmaz).
+// - Bekleme sırasında hiçbir kilit tutulmaz; ilgisiz işler etkilenmez.
+// - Pencereyi açan thread pencere açıkken (mesaj döngüsü üzerinden) yeniden PIN isterse
+//   kendini bekleyip kilitlenmemesi için hemen NTE_UI_REQUIRED alır.
+struct LoginGate {
+  std::mutex mutex;
+  std::condition_variable finished;
+  bool open = false;             // bir PIN penceresi şu an açık mı
+  DWORD owner = 0;               // pencereyi açan thread
+  unsigned long long round = 0;  // biten pencere sayısı
+  SECURITY_STATUS result = ERROR_SUCCESS;  // son pencerenin sonucu
+} login_gate;
+SECURITY_STATUS failure_status() {
+  try { throw; }
+  catch (SECURITY_STATUS s) { return s; }
+  catch (const pkcs11::Error& e) { return status(e.value); }
+  catch (const std::bad_alloc&) { return NTE_NO_MEMORY; }
+  catch (...) { return NTE_INTERNAL_ERROR; }
+}
+void prompt_login(Provider& p) {
+  std::unique_lock<std::mutex> lock(login_gate.mutex);
+  if (login_gate.open) {
+    if (login_gate.owner == GetCurrentThreadId()) throw static_cast<SECURITY_STATUS>(NTE_UI_REQUIRED);
+    const auto round = login_gate.round;
+    login_gate.finished.wait(lock, [round] { return login_gate.round != round; });
+    if (login_gate.result != ERROR_SUCCESS) throw login_gate.result;
+    return;  // diğer thread'in penceresiyle giriş yapıldı; çağıran işlemi yeniden dener
+  }
+  login_gate.open = true; login_gate.owner = GetCurrentThreadId();
+  lock.unlock();
+  SECURITY_STATUS result = ERROR_SUCCESS;
+  try { show_pin_dialog(p); }
+  catch (...) {
+    result = failure_status();
+    lock.lock();
+    login_gate.open = false; login_gate.owner = 0; ++login_gate.round; login_gate.result = result;
+    login_gate.finished.notify_all();
+    throw;
+  }
+  lock.lock();
+  login_gate.open = false; login_gate.owner = 0; ++login_gate.round; login_gate.result = result;
+  login_gate.finished.notify_all();
 }
 SECURITY_STATUS WINAPI sign_hash(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, void* info, PBYTE hash, DWORD size,
     PBYTE signature, DWORD capacity, DWORD* result, DWORD f) {
