@@ -14,6 +14,16 @@ Modules remain loaded until process exit; only initialization owned by the bridg
 is finalized. External code must not independently finalize a module while it
 is in use by the bridge.
 
+The slot list is read as a snapshot. A token can be inserted or removed between
+the size query and the fill query, so the backend tracks the allocated capacity
+separately from the reported count. It retries from the size query when the list
+grew (CKR_BUFFER_TOO_SMALL), up to 5 attempts, and then fails with
+CKR_GENERAL_ERROR. It walks only the slots the module actually filled. No slot
+fails with CKR_TOKEN_NOT_PRESENT. A list above 4096 slots, or a success that
+reports more slots than the buffer holds, is refused. A token removed after the
+snapshot surfaces as an error from C_GetTokenInfo or C_OpenSession. There is no
+reconnect service.
+
 Keys are addressed by CKA_ID, or by a unique CKA_LABEL when no key has the
 requested name as its hex ID. The key role comes from the public object (CKA_VERIFY,
 CKA_ENCRYPT); a key without the signing role is refused before login. Public objects provide RSA modulus/exponent or DER
