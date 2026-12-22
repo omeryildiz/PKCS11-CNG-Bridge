@@ -14,6 +14,30 @@ Modules remain loaded until process exit; only initialization owned by the bridg
 is finalized. External code must not independently finalize a module while it
 is in use by the bridge.
 
+The Windows KSP uses four kinds of locks, and none of them is held while a PIN
+dialog is open:
+
+| Lock | Scope | Held for |
+|---|---|---|
+| Handle-table lock | Provider, key, enumeration and buffer tables | Short lookups, inserts and removals only. No PKCS#11 call, PIN dialog, BCrypt or registry access runs under it. |
+| Per-key lock | A key handle's mutable state (pending settings and the finalized value) | Copying or updating that state only. |
+| Naming lock | The name check and the key creation that follows it | The duration of a generation, import or unwrap in the token. Two threads cannot create keys with the same name. |
+| Module lock | All calls to one PKCS#11 module | Each multi-step PKCS#11 operation, so that operations sharing a session cannot interleave. |
+
+Every call takes a strong reference to its provider and key and then releases the
+table lock:
+
+- Freeing a handle removes it from the table. A call that has already started
+  finishes with its own reference.
+- The last reference is dropped outside the table lock, so closing the session
+  does not happen under it.
+- A key handle can be freed after its provider handle has been freed.
+- If a call creates a handle after token I/O and the provider was closed in the
+  meantime, it fails with NTE_INVALID_HANDLE. A persistent key created in the
+  token stays there.
+- While FinalizeKey or DeleteKey is running on a handle, SetKeyProperty,
+  FinalizeKey and DeleteKey on the same handle fail with NTE_BAD_KEY_STATE.
+
 The slot list is read as a snapshot. A token can be inserted or removed between
 the size query and the fill query, so the backend tracks the allocated capacity
 separately from the reported count. It retries from the size query when the list

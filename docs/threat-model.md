@@ -17,9 +17,14 @@ against process-memory access by privileged code. PKCS#11 login is token-wide
 within a process; this is not per-handle isolation. Bridge sessions never issue
 C_Logout that would disrupt other callers. Wrong PINs are not automatically retried.
 
-Module calls and KSP handle access are serialized. Buffers, attributes, handle
-ownership and signature parameters are checked; C++ exceptions do not cross the
-KSP boundary. A stalled vendor call can still block the process. Loaded modules
+Calls to one module are serialized. KSP handle tables are locked only for short
+lookups and updates, and each operation keeps its provider and key alive until it
+returns. Buffers, attributes, handle ownership and signature parameters are
+checked; C++ exceptions do not cross the KSP boundary. A stalled vendor call
+blocks other calls to the same module. It also blocks key creation in the same
+process, because a name check and the key creation that follows it run under one
+process-wide lock. It does not block handle lookups, property reads or calls to
+other modules. Loaded modules
 remain cached until process exit; external users of the same module must coordinate
 C_Finalize. No automatic token reconnect, PIN-pad or context-specific login is
 implemented.
