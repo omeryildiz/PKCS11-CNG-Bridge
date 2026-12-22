@@ -93,6 +93,46 @@ $env:STRICT_ECDSA_SHIM_TARGET = 'C:\SoftHSM2\lib\softhsm2-x64.dll'
 
 The shim is a test tool only; never configure it for production use.
 
+## Concurrency (thread safety)
+
+`bridge-concurrency-tests.exe` calls the KSP function table in
+`build\PKCS11KSP.dll` directly. It does not go through the NCrypt router, so it
+exercises the bridge's own locking.
+
+It needs a token prepared with `--provision`, which provides the P-256 signing key
+`b1`. It also needs the test module `test-gate-shim.dll`, which forwards to the
+module named by `GATE_SHIM_TARGET`. The test can make one PKCS#11 function
+(`C_Sign`, `C_GenerateKeyPair` or `C_FindObjectsInit`) wait inside the module until
+the test releases it. This way the test knows that a token call is in progress
+without relying on timing.
+
+While a call waits, unrelated work must finish within 5 seconds. Otherwise the
+test releases the waiting call and reports `KALDI`. The checks are:
+
+- Opening a PIN dialog does not hold any lock. The test opens the dialog and
+  closes it itself. Do not type a PIN into it.
+- A provider or key can be freed while a signature is in progress. The
+  signature still completes and verifies.
+- Two concurrent generations with the same name reach the token once. The other
+  generation gets `NTE_EXISTS`.
+- Freeing the provider while a key is being opened leaves no key handle.
+- Freed or orphaned enumeration state is rejected.
+- 40 parallel signatures verify.
+
+Like the mechanism tests, it reads the PIN from the console.
+
+```powershell
+# elevated, after uninstall.ps1:
+.\scripts\install.ps1 -ModulePath C:\path\build\test-gate-shim.dll -TokenLabel 'Token Label' -BuildDirectory C:\path\build
+# normal user:
+$env:SOFTHSM2_CONF = 'C:\SoftHSM2\etc\softhsm2.conf'
+$env:GATE_SHIM_TARGET = 'C:\SoftHSM2\lib\softhsm2-x64.dll'
+.\build\bridge-concurrency-tests.exe
+```
+
+Reinstall with the real module afterwards. Same-module PKCS#11 calls still wait
+for each other by design, and the test does not treat that as a failure.
+
 ## Uninstall and lifecycle
 
 - Close clients and run scripts/uninstall.ps1 as Administrator. Confirm only the
