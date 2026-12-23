@@ -110,6 +110,13 @@ if(PKCS11_CNG_BUILD_KSP)
   target_include_directories(bridge-cng-test PRIVATE src/windows)
   target_compile_definitions(bridge-cng-test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(bridge-cng-test PRIVATE bcrypt ncrypt)
+  # Örnek uygulama: köprüyü yalnızca CNG üzerinden kullanan pencereli demo. PKCS#11
+  # başlıklarına ve pkcs11_bridge kütüphanesine bilerek bağlanmaz. Token gerektirdiği
+  # için CTest'e eklenmez, elle çalıştırılır (examples/cng-demo/README.md).
+  add_executable(bridge-demo WIN32 examples/cng-demo/cng_demo.cpp)
+  target_compile_definitions(bridge-demo PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(bridge-demo PRIVATE /W4 /permissive- /EHsc /utf-8)
+  target_link_libraries(bridge-demo PRIVATE ncrypt bcrypt comctl32 comdlg32)
   # Mechanism acceptance matrix: needs an installed provider and a provisioned token,
   # so it is run manually (docs/windows-testing.md), not by CTest.
   add_executable(bridge-mechanism-tests tests/windows/mechanism_tests.cpp)
