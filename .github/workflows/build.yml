@@ -10,7 +10,15 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      # Repo SHA-256 commit kimlikleri kullanıyor; actions/checkout repoyu SHA-1 olarak
+      # hazırladığı için commit'i bulamıyor. Bu yüzden kodu git ile kendimiz indiriyoruz.
+      - name: Checkout (SHA-256 repository)
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git fetch --depth=1 --no-tags origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
       - name: Install test dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build softhsm2 libsofthsm2-dev opensc openssl
       - name: Configure
@@ -22,7 +30,15 @@ jobs:
   windows:
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      # Repo SHA-256 commit kimlikleri kullanıyor; actions/checkout repoyu SHA-1 olarak
+      # hazırladığı için commit'i bulamıyor. Bu yüzden kodu git ile kendimiz indiriyoruz.
+      - name: Checkout (SHA-256 repository)
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git fetch --depth=1 --no-tags origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
       - name: Obtain upstream headers outside repository
         shell: pwsh
         run: |
