@@ -57,7 +57,7 @@ decryption, key generation, import, deletion, AES-KWP wrap/unwrap, public export
 and refusal of out-of-scope algorithms. Results are checked independently with
 BCrypt (public keys only) and by reading token attributes through PKCS#11.
 Features the bridge does not implement yet are reported as `HENUZ YOK`, not as
-failures. A recorded run (Windows 11, SoftHSM2 2.5.0) gave 106 passed, 0 failed,
+failures. A recorded run (Windows 11, SoftHSM2 2.5.0) gave 107 passed, 0 failed,
 0 not yet implemented and 13 skipped. The skipped rows are SHA-2 OAEP, which SoftHSM 2.5
 does not accept, and ECDSA truncation, which passes with the strict shim; see
 compatibility.md. Interface choices for those features are collected in the `contract`
