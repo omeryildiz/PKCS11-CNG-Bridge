@@ -44,8 +44,11 @@ struct Enumeration { NCRYPT_PROV_HANDLE provider; std::vector<pkcs11::Key> keys;
 // Thread güvenliği: handles_mutex yalnızca aşağıdaki kayıt tablolarını korur ve kısa süre
 // tutulur. Altında token (PKCS#11) çağrısı, PIN penceresi, BCrypt ya da registry işi yapılmaz.
 std::mutex handles_mutex;
-std::map<NCRYPT_PROV_HANDLE, std::shared_ptr<Provider>> providers;
-std::map<NCRYPT_KEY_HANDLE, std::shared_ptr<Key>> keys;
+// Bu iki tablo token oturumu tutan Backend'lere sahip ve bilerek hiç silinmez. Uygulama
+// tanıtıcılarını kapatmadan çıkarsa, süreç kapanırken silinen tablo zaten kapanmış PKCS#11
+// modülüne C_CloseSession çağırıp süreci çökertirdi. Belleği işletim sistemi temizler.
+auto& providers = *new std::map<NCRYPT_PROV_HANDLE, std::shared_ptr<Provider>>;
+auto& keys = *new std::map<NCRYPT_KEY_HANDLE, std::shared_ptr<Key>>;
 std::map<void*, std::shared_ptr<Enumeration>> enumerations;
 std::set<void*> buffers;
 ULONG_PTR next_handle = 1;
