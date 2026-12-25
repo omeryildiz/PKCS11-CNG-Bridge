@@ -10,9 +10,12 @@ initializes the module, selects one uniquely labeled token and opens a read-only
 serial session. A shared module cache avoids racing initialization/finalization
 between provider handles. Calls on a shared module are serialized. A backend
 closes only its own session and never explicitly logs out another caller.
-Modules remain loaded until process exit; only initialization owned by the bridge
-is finalized. External code must not independently finalize a module while it
-is in use by the bridge.
+Modules remain loaded and initialized until process exit. The bridge never calls
+C_Finalize: at process exit Windows may already have detached the module before
+the bridge, and a late C_Finalize or C_CloseSession crashed the process
+(0xC0000409 in SoftHSM2). The module and handle tables are therefore never
+destroyed, and the operating system reclaims them. External code must not
+independently finalize a module while it is in use by the bridge.
 
 The Windows KSP uses four kinds of locks, and none of them is held while a PIN
 dialog is open:

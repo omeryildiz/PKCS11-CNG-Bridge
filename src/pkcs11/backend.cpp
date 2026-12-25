@@ -95,7 +95,11 @@ std::shared_ptr<Module> acquire(const std::string& path) {
   if (path.find('\0') != std::string::npos || !std::filesystem::u8path(path).is_absolute()) throw std::invalid_argument("module path must be absolute");
   const auto canonical = std::filesystem::canonical(std::filesystem::u8path(path)).u8string();
   static std::mutex mutex;
-  static std::map<std::string, std::shared_ptr<Module>> modules;
+  // Tablo bilerek hiç silinmez, böylece süreç kapanırken C_Finalize çağrılmaz. Windows'ta
+  // kapanışta PKCS#11 DLL'i (ör. SoftHSM) köprüden önce kapanabiliyor; ardından gelen
+  // C_Finalize kapanmış modülü çağırıp süreci çökertiyordu (0xC0000409). Belleği ve modülü
+  // işletim sistemi temizler.
+  static auto& modules = *new std::map<std::string, std::shared_ptr<Module>>;
   std::lock_guard<std::mutex> lock(mutex);
   auto& module = modules[canonical];
   if (!module) module = std::make_shared<Module>(canonical);
