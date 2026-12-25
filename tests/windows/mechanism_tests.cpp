@@ -91,6 +91,7 @@ std::string refused(SECURITY_STATUS status, const std::string& operation) {
 // corresponding positive feature exists; until then it is reported with a note.
 bool supports_generate = false, supports_decrypt = false, supports_encrypt = false;
 bool supports_wrap = false;
+bool supports_import = false;  // Adım 5: içe aktarma bu çalıştırmada çalıştı mı
 std::string vacuous(bool supported, const char* feature) {
   if (supported) return {};
   return std::string(" (not: ") + feature + " henüz desteklenmediği için bu ret kendiliğinden geliyor)";
@@ -221,6 +222,18 @@ class Token {
     return out;
   }
   CK_RV destroy(CK_OBJECT_HANDLE h) { return f_->C_DestroyObject(session_, h); }
+  // Token SHA-256'lı OAEP'i kabul ediyor mu? (Örneğin SoftHSM 2.5 yalnızca SHA-1 kabul eder.)
+  // Yalnızca işlem başlatılır, sonra geçersiz bir girdiyle hemen sonlandırılır; şifre çözülmez.
+  CK_RV probe_oaep_sha256(CK_OBJECT_HANDLE key) {
+    CK_RSA_PKCS_OAEP_PARAMS params{CKM_SHA256, CKG_MGF1_SHA256, CKZ_DATA_SPECIFIED, nullptr, 0};
+    CK_MECHANISM mechanism{CKM_RSA_PKCS_OAEP, &params, sizeof params};
+    const auto rv = f_->C_DecryptInit(session_, &mechanism, key);
+    if (rv == CKR_OK) {
+      CK_BYTE input[1] = {0}, output[1024]; CK_ULONG n = sizeof output;
+      f_->C_Decrypt(session_, input, sizeof input, output, &n);  // 1 bayt geçersiz: işlem sonlanır
+    }
+    return rv;
+  }
 
   void generate_pair(const Bytes& id, const std::string& label, CK_KEY_TYPE type, unsigned bits, Role role, bool transportable) {
     CK_OBJECT_CLASS pub_class = CKO_PUBLIC_KEY, priv_class = CKO_PRIVATE_KEY;
@@ -333,6 +346,22 @@ struct BKey { BCRYPT_KEY_HANDLE h = nullptr; ~BKey() { if (h) BCryptDestroyKey(h
 
 void need(const Spec& s) {
   if (!available.count(s.name)) throw Skip(bridge::utf8(s.name) + " anahtarı token'da yok; önce --provision çalıştırın");
+}
+// Token SHA-2'li OAEP'i desteklemiyorsa köprünün OAEP şifre çözmesi bu ortamda doğrulanamaz.
+bool token_oaep_sha2 = true;
+std::string token_oaep_note;
+void need_oaep() {
+  if (!token_oaep_sha2) throw Skip("token SHA-256 ile OAEP'i kabul etmiyor (" + token_oaep_note + "; örneğin SoftHSM 2.5 yalnızca SHA-1 "
+                                   "kabul eder). Köprünün OAEP şifre çözmesi bu ortamda doğrulanamaz.");
+}
+// Şifre çözme ret satırlarının notu. Token SHA-2 OAEP'i desteklemediğinde olumlu şifre
+// çözme denenemez; ama bu satırlardaki ret token'a gitmeden köprünün kendi kontrolünden
+// gelir, bu yüzden "henüz desteklenmiyor" notu yanıltıcı olur.
+std::string decrypt_note() {
+  if (supports_decrypt) return {};
+  if (!token_oaep_sha2) return " (not: token SHA-2 OAEP'i desteklemediği için olumlu şifre çözme bu ortamda doğrulanamadı; "
+                               "bu ret köprünün kendi kontrolünden geliyor)";
+  return vacuous(false, "şifre çözme");
 }
 SECURITY_STATUS open_key(const std::wstring& name, NKey& k) {
   return NCryptOpenKey(provider, &k.h, name.c_str(), 0, NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG);
@@ -552,7 +581,7 @@ void oaep_tests() {
   for (const auto& s : rsa_decrypt)
     for (const auto& d : digests)
       run("Şifre çözme CKM_RSA_PKCS_OAEP", title(s) + " " + d.name, [&] {
-        need(s);
+        need(s); need_oaep();
         NKey k; open_required(s.name, k);
         const auto blob = export_public(k.h);
         const auto plain = random_bytes(32);
@@ -575,12 +604,44 @@ void oaep_tests() {
     require_ok(NCryptEncrypt(k.h, const_cast<PBYTE>(plain.data()), static_cast<DWORD>(plain.size()), &oaep, cipher.data(), n, &n,
                              NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG), "NCryptEncrypt");
     cipher.resize(n); supports_encrypt = true;
+    // Şifreleme açık anahtarla yapıldı; sonucu yalnızca token çözebilir.
+    if (!token_oaep_sha2)
+      throw Skip("şifreleme çalıştı (" + std::to_string(n) + " bayt) ama token SHA-256 ile OAEP'i kabul etmediği için sonuç "
+                 "token'da doğrulanamadı");
     Bytes out; const auto status = decrypt(k.h, cipher, &oaep, NCRYPT_PAD_OAEP_FLAG, out);
     if (status == static_cast<SECURITY_STATUS>(NTE_NOT_SUPPORTED))
       throw Skip("şifreleme çalıştı ama şifre çözme olmadığı için sonuç doğrulanamadı");
     require_ok(status, "NCryptDecrypt");
     require(out == plain, "şifrelenip çözülen veri aynı değil");
     return "şifrelenen veri token'da doğru çözüldü";
+  });
+  // Adım 4: OAEP'in sınır durumları.
+  const std::string group = "Şifre çözme CKM_RSA_PKCS_OAEP";
+  run(group, "Bozulmuş şifreli metin reddedilmeli (RSA-2048 SHA-256)", [&] {
+    need(rsa_decrypt[0]); need_oaep(); NKey k; open_required(rsa_decrypt[0].name, k);
+    BCRYPT_OAEP_PADDING_INFO oaep{BCRYPT_SHA256_ALGORITHM, nullptr, 0};
+    auto cipher = bcrypt_encrypt(export_public(k.h), &oaep, BCRYPT_PAD_OAEP, random_bytes(32));
+    cipher.back() ^= 1;
+    Bytes out; return refused(decrypt(k.h, cipher, &oaep, NCRYPT_PAD_OAEP_FLAG, out), "bozulmuş şifreli metin") + decrypt_note();
+  });
+  run(group, "Kısa tampon: NTE_BUFFER_TOO_SMALL ve gerçek düz metin boyu", [&] {
+    need(rsa_decrypt[0]); need_oaep(); NKey k; open_required(rsa_decrypt[0].name, k);
+    BCRYPT_OAEP_PADDING_INFO oaep{BCRYPT_SHA256_ALGORITHM, nullptr, 0};
+    const auto cipher = bcrypt_encrypt(export_public(k.h), &oaep, BCRYPT_PAD_OAEP, random_bytes(32));
+    BYTE small[8]{}; DWORD n = 0;
+    const auto status = NCryptDecrypt(k.h, const_cast<PBYTE>(cipher.data()), static_cast<DWORD>(cipher.size()), &oaep, small,
+                                      sizeof small, &n, NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG);
+    require_ok(status == static_cast<SECURITY_STATUS>(NTE_BUFFER_TOO_SMALL) ? ERROR_SUCCESS : status, "NCryptDecrypt (kısa tampon)");
+    require(status == static_cast<SECURITY_STATUS>(NTE_BUFFER_TOO_SMALL), "kısa tampon kabul edildi");
+    require(n == 32, "bildirilen boyut " + std::to_string(n) + "; beklenen 32");
+    return "ret: " + code(status) + "; gereken boyut 32";
+  });
+  run(group, "Etiketli (label) OAEP reddedilmeli", [&] {
+    need(rsa_decrypt[0]); NKey k; open_required(rsa_decrypt[0].name, k);
+    BYTE label[] = {'m', 't'};
+    BCRYPT_OAEP_PADDING_INFO oaep{BCRYPT_SHA256_ALGORITHM, label, sizeof label};
+    const auto cipher = bcrypt_encrypt(export_public(k.h), &oaep, BCRYPT_PAD_OAEP, random_bytes(32));
+    Bytes out; return refused(decrypt(k.h, cipher, &oaep, NCRYPT_PAD_OAEP_FLAG, out), "etiketli OAEP");  // köprünün kendi kontrolü: token'a gitmez
   });
 }
 void role_tests() {
@@ -597,7 +658,7 @@ void role_tests() {
     BCRYPT_OAEP_PADDING_INFO oaep{BCRYPT_SHA256_ALGORITHM, nullptr, 0};
     const auto cipher = bcrypt_encrypt(blob, &oaep, BCRYPT_PAD_OAEP, random_bytes(32));
     Bytes out;
-    return refused(decrypt(k.h, cipher, &oaep, NCRYPT_PAD_OAEP_FLAG, out), "şifre çözme") + vacuous(supports_decrypt, "şifre çözme");
+    return refused(decrypt(k.h, cipher, &oaep, NCRYPT_PAD_OAEP_FLAG, out), "şifre çözme") + decrypt_note();
   });
   run("Rol ayrımı", "İmza anahtarının public kısmıyla şifreleme reddedilmeli (RSA-2048)", [&] {
     need(rsa_sign[0]);
@@ -608,6 +669,69 @@ void role_tests() {
     return refused(NCryptEncrypt(k.h, const_cast<PBYTE>(plain.data()), static_cast<DWORD>(plain.size()), &oaep, out.data(),
                                  static_cast<DWORD>(out.size()), &n, NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG), "şifreleme") +
            vacuous(supports_encrypt, "şifreleme");
+  });
+}
+// Adım 2: anahtarı adıyla (CKA_LABEL) açma ve anahtarın gerçek rolünü bildirme.
+std::wstring key_name(NCRYPT_KEY_HANDLE k) {
+  wchar_t text[512]{}; DWORD n = 0;
+  require_ok(NCryptGetProperty(k, NCRYPT_NAME_PROPERTY, reinterpret_cast<PBYTE>(text), sizeof text, &n, NCRYPT_SILENT_FLAG), "NCRYPT_NAME_PROPERTY");
+  return text;
+}
+DWORD key_usage(NCRYPT_KEY_HANDLE k) {
+  DWORD value = 0, n = 0;
+  require_ok(NCryptGetProperty(k, NCRYPT_KEY_USAGE_PROPERTY, reinterpret_cast<PBYTE>(&value), sizeof value, &n, NCRYPT_SILENT_FLAG), "NCRYPT_KEY_USAGE_PROPERTY");
+  return value;
+}
+void name_tests() {
+  const std::string group = "Ad ve rol";
+  run(group, "Etiketle açma ve imza (P-256, mt-p256-sign)", [&] {
+    const auto& s = ec_sign[0]; need(s);
+    NKey by_label; open_required(bridge::wide(s.label), by_label);
+    const auto reported = key_name(by_label.h);
+    require(reported == bridge::wide(s.label), "NCRYPT_NAME_PROPERTY etiketi değil: " + bridge::utf8(reported));
+    NKey by_id; open_required(s.name, by_id);
+    const auto blob = export_public(by_id.h);
+    require(export_public(by_label.h) == blob, "etiketle açılan anahtar ID ile açılanla aynı değil");
+    return "ID ile açılanla aynı anahtar; " + sign_and_verify(by_label.h, s.type, s.bits, blob);
+  });
+  run(group, "ID ile açılan anahtarın adı küçük harfli hex CKA_ID kalır (A1)", [&] {
+    need(rsa_sign[0]);
+    NKey k; open_required(L"A1", k);
+    const auto reported = key_name(k.h);
+    require(reported == L"a1", "ad 'a1' değil: " + bridge::utf8(reported));
+    return std::string("ad: a1");
+  });
+  run(group, "Aynı etiketli iki anahtar: etiketle açma reddedilmeli", [&] {
+    Sweep sweep(*token);
+    const auto label = "mt-dup-" + pkcs11::hex(random_bytes(4));
+    for (int i = 0; i < 2; ++i) {
+      Bytes id = {0xdd}; const auto tail = random_bytes(3); id.insert(id.end(), tail.begin(), tail.end());
+      token->generate_pair(id, label, CKK_EC, 256, Role::Sign, false);
+    }
+    NKey k; return refused(open_key(bridge::wide(label), k), "belirsiz etiketle açma");
+  });
+  run(group, "Bulunmayan ad: NTE_BAD_KEYSET", [&] {
+    NKey k; const auto status = open_key(bridge::wide("mt-yok-" + pkcs11::hex(random_bytes(4))), k);
+    require(status == static_cast<SECURITY_STATUS>(NTE_BAD_KEYSET), "beklenen NTE_BAD_KEYSET, gelen " + code(status));
+    return "ret: " + code(status);
+  });
+  run(group, "NCRYPT_KEY_USAGE_PROPERTY: imza anahtarı (a1) yalnızca imza", [&] {
+    need(rsa_sign[0]); NKey k; open_required(rsa_sign[0].name, k);
+    const auto usage = key_usage(k.h);
+    require(usage == NCRYPT_ALLOW_SIGNING_FLAG, "beklenen NCRYPT_ALLOW_SIGNING_FLAG, gelen " + code(static_cast<long>(usage)));
+    return std::string("NCRYPT_ALLOW_SIGNING_FLAG");
+  });
+  run(group, "NCRYPT_KEY_USAGE_PROPERTY: şifre çözme anahtarı (c1) yalnızca şifre çözme", [&] {
+    need(rsa_decrypt[0]); NKey k; open_required(rsa_decrypt[0].name, k);
+    const auto usage = key_usage(k.h);
+    require(usage == NCRYPT_ALLOW_DECRYPT_FLAG, "beklenen NCRYPT_ALLOW_DECRYPT_FLAG, gelen " + code(static_cast<long>(usage)));
+    return std::string("NCRYPT_ALLOW_DECRYPT_FLAG");
+  });
+  run(group, "Şifre çözme anahtarı (c1) imza boyut sorgusunda reddedilmeli (PIN'den önce)", [&] {
+    need(rsa_decrypt[0]); NKey k; open_required(rsa_decrypt[0].name, k);
+    Padding pad = pkcs1(BCRYPT_SHA256_ALGORITHM); const auto hash = random_bytes(32); DWORD n = 0;
+    return refused(NCryptSignHash(k.h, pad.info(), const_cast<PBYTE>(hash.data()), static_cast<DWORD>(hash.size()), nullptr, 0, &n,
+                                  pad.ncrypt_flags() | NCRYPT_SILENT_FLAG), "boyut sorgusu");
   });
 }
 void generation_tests() {
@@ -634,12 +758,53 @@ void generation_tests() {
       if (c.role == Role::Sign) return detail + "; " + sign_and_verify(k.h, c.type, c.bits, blob);
       BCRYPT_OAEP_PADDING_INFO oaep{BCRYPT_SHA256_ALGORITHM, nullptr, 0};
       const auto plain = random_bytes(32);
+      if (!token_oaep_sha2) return detail + "; token SHA-256 ile OAEP'i kabul etmediği için kullanım denenmedi";
       Bytes out; const auto status = decrypt(k.h, bcrypt_encrypt(blob, &oaep, BCRYPT_PAD_OAEP, plain), &oaep, NCRYPT_PAD_OAEP_FLAG, out);
       if (status == static_cast<SECURITY_STATUS>(NTE_NOT_SUPPORTED)) return detail + "; şifre çözme olmadığı için kullanım denenmedi";
       require_ok(status, "NCryptDecrypt"); require(out == plain, "çözülen veri aynı değil");
       return detail + "; OAEP ile şifre çözme çalıştı";
     });
   }
+  // Adım 3: üretilen anahtarın adıyla geri açılması ve üretim ayarlarının sınırları.
+  const std::string group = "Üretme ayarları";
+  run(group, "Üretilen anahtar adıyla yeniden açılır; aynı adla ikinci üretim NTE_EXISTS (P-256)", [&] {
+    Sweep sweep(*token); const auto name = unique_name(L"mt-gen-");
+    NKey k; require_ok(generate(BCRYPT_ECDSA_P256_ALGORITHM, 0, contract::sign_usage, name, k), "anahtar üretme");
+    NKey again; open_required(name, again);
+    require(key_name(again.h) == name, "NCRYPT_NAME_PROPERTY üretimde verilen ad değil");
+    require(export_public(again.h) == export_public(k.h), "adıyla açılan anahtar üretilenle aynı değil");
+    NKey duplicate; const auto status = generate(BCRYPT_ECDSA_P256_ALGORITHM, 0, contract::sign_usage, name, duplicate);
+    require(status == static_cast<SECURITY_STATUS>(NTE_EXISTS), "ikinci üretim: beklenen NTE_EXISTS, gelen " + code(status));
+    return "adıyla açıldı; ikinci üretim: " + code(status);
+  });
+  // Bekleyen (henüz token'da olmayan) bir anahtara tek bir ayar uygular.
+  auto pending_setting = [&](LPCWSTR property, DWORD value) {
+    Sweep sweep(*token); NKey k;
+    require_ok(NCryptCreatePersistedKey(provider, &k.h, BCRYPT_RSA_ALGORITHM, unique_name(L"mt-gen-").c_str(), 0, NCRYPT_MACHINE_KEY_FLAG),
+               "NCryptCreatePersistedKey");
+    return NCryptSetProperty(k.h, property, reinterpret_cast<PBYTE>(&value), sizeof value, NCRYPT_SILENT_FLAG);
+  };
+  run(group, "Düz metin dışa aktarma politikası reddedilmeli", [&] {
+    return refused(pending_setting(NCRYPT_EXPORT_POLICY_PROPERTY, NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG),
+                   "NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG");
+  });
+  run(group, "İmza ve şifre çözme birlikte istenirse reddedilmeli (tek rol)", [&] {
+    return refused(pending_setting(NCRYPT_KEY_USAGE_PROPERTY, NCRYPT_ALLOW_SIGNING_FLAG | NCRYPT_ALLOW_DECRYPT_FLAG), "çift rol");
+  });
+  run(group, "Taşınabilir anahtar: CKA_EXTRACTABLE=TRUE ve CKA_WRAP_WITH_TRUSTED=TRUE (P-256)", [&] {
+    Sweep sweep(*token); NKey k;
+    require_ok(NCryptCreatePersistedKey(provider, &k.h, BCRYPT_ECDSA_P256_ALGORITHM, unique_name(L"mt-gen-").c_str(), 0, NCRYPT_MACHINE_KEY_FLAG),
+               "NCryptCreatePersistedKey");
+    DWORD policy = NCRYPT_ALLOW_EXPORT_FLAG;
+    require_ok(NCryptSetProperty(k.h, NCRYPT_EXPORT_POLICY_PROPERTY, reinterpret_cast<PBYTE>(&policy), sizeof policy, NCRYPT_SILENT_FLAG),
+               "NCRYPT_EXPORT_POLICY_PROPERTY");
+    require_ok(NCryptFinalizeKey(k.h, NCRYPT_SILENT_FLAG), "NCryptFinalizeKey");
+    const auto pair = pair_from(sweep.added());
+    auto detail = check_pair(pair, CKK_EC, 256, Role::Sign, false);
+    require(token->flag(pair.priv, CKA_EXTRACTABLE) == true, "CKA_EXTRACTABLE TRUE değil");
+    require(token->flag(pair.priv, CKA_WRAP_WITH_TRUSTED) == true, "CKA_WRAP_WITH_TRUSTED TRUE değil");
+    return detail + "; EXTRACTABLE ve WRAP_WITH_TRUSTED TRUE";
+  });
 }
 struct SoftKey {
   Bytes pkcs8, bcrypt_private, public_blob;
@@ -685,6 +850,7 @@ void import_tests() {
         const auto& blob = pkcs8 ? soft.pkcs8 : soft.bcrypt_private;
         require_ok(NCryptImportKey(provider, 0, blob_type, &label.desc, &k.h, const_cast<PBYTE>(blob.data()), static_cast<DWORD>(blob.size()),
                                    NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG), "NCryptImportKey");
+        supports_import = true;
         auto detail = check_pair(pair_from(sweep.added()), c.type, c.bits, Role::Any, true);
         detail += "; " + sign_and_verify(k.h, c.type, c.bits, soft.public_blob);
         DWORD n = 0;
@@ -694,6 +860,63 @@ void import_tests() {
       });
     }
   }
+  // Adım 5: içe aktarılan anahtarın adı ve rolü; reddedilmesi gereken içerikler.
+  // Ret satırlarında token'da hiçbir nesne kalmadığı da kontrol edilir.
+  const std::string group = "İçe aktarma ayarları";
+  SoftKey p256; std::string p256_error;
+  try { make_soft_key(BCRYPT_ECDSA_P256_ALGORITHM, CKK_EC, 256, p256); } catch (const std::exception& e) { p256_error = e.what(); }
+  auto import = [&](const wchar_t* blob_type, const Bytes& blob, NCryptBufferDesc* params, NKey& k, DWORD extra) {
+    return NCryptImportKey(provider, 0, blob_type, params, &k.h, const_cast<PBYTE>(blob.data()), static_cast<DWORD>(blob.size()),
+                           NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG | extra);
+  };
+  auto refuse_import = [&](const wchar_t* blob_type, const Bytes& blob, bool named, const std::string& what) {
+    Sweep sweep(*token); NKey k; NameBuffer label(unique_name(L"mt-imp-"));
+    const auto status = import(blob_type, blob, named ? &label.desc : nullptr, k, 0);
+    const auto left = sweep.added().size();
+    require(left == 0, "ret sonrası token'da " + std::to_string(left) + " nesne kaldı");
+    return refused(status, what) + vacuous(supports_import, "içe aktarma");
+  };
+  run(group, "İçe aktarılan anahtar adıyla yeniden açılır; aynı adla ikinci içe aktarma NTE_EXISTS (P-256)", [&] {
+    if (!p256_error.empty()) throw Skip(p256_error);
+    Sweep sweep(*token); const auto name = unique_name(L"mt-imp-"); NameBuffer label(name);
+    NKey k; require_ok(import(BCRYPT_ECCPRIVATE_BLOB, p256.bcrypt_private, &label.desc, k, 0), "NCryptImportKey");
+    NKey again; open_required(name, again);
+    require(key_name(again.h) == name, "NCRYPT_NAME_PROPERTY içe aktarmada verilen ad değil");
+    const auto detail = sign_and_verify(again.h, CKK_EC, 256, p256.public_blob);
+    NameBuffer same(name); NKey duplicate;
+    const auto status = import(BCRYPT_ECCPRIVATE_BLOB, p256.bcrypt_private, &same.desc, duplicate, 0);
+    require(status == static_cast<SECURITY_STATUS>(NTE_EXISTS), "ikinci içe aktarma: beklenen NTE_EXISTS, gelen " + code(status));
+    return "adıyla açıldı, " + detail + "; ikinci içe aktarma: " + code(status);
+  });
+  run(group, "Adsız içe aktarma reddedilmeli (geçici anahtar yok)", [&] {
+    if (!p256_error.empty()) throw Skip(p256_error);
+    return refuse_import(BCRYPT_ECCPRIVATE_BLOB, p256.bcrypt_private, false, "adsız içe aktarma");
+  });
+  run(group, "Bozuk (yarıda kesilmiş) PKCS#8 reddedilmeli", [&] {
+    if (!p256_error.empty()) throw Skip(p256_error);
+    Bytes broken(p256.pkcs8.begin(), p256.pkcs8.begin() + static_cast<std::ptrdiff_t>(p256.pkcs8.size() / 2));
+    const auto result = refuse_import(NCRYPT_PKCS8_PRIVATE_KEY_BLOB, broken, true, "bozuk PKCS#8");
+    wipe(broken); return result;
+  });
+  run(group, "RSA-1024 içe aktarma reddedilmeli (liste 2048–4096 diyor)", [&] {
+    SoftKey small;
+    try { make_soft_key(BCRYPT_RSA_ALGORITHM, CKK_RSA, 1024, small); } catch (const std::exception& e) { throw Skip(e.what()); }
+    return refuse_import(BCRYPT_RSAFULLPRIVATE_BLOB, small.bcrypt_private, true, "RSA-1024 içe aktarma");
+  });
+  run(group, "NCRYPT_DO_NOT_FINALIZE_FLAG: rol FinalizeKey'den önce seçilir (RSA-2048 PKCS#8, şifre çözme)", [&] {
+    SoftKey rsa;
+    try { make_soft_key(BCRYPT_RSA_ALGORITHM, CKK_RSA, 2048, rsa); } catch (const std::exception& e) { throw Skip(e.what()); }
+    Sweep sweep(*token); NameBuffer label(unique_name(L"mt-imp-")); NKey k;
+    require_ok(import(NCRYPT_PKCS8_PRIVATE_KEY_BLOB, rsa.pkcs8, &label.desc, k, NCRYPT_DO_NOT_FINALIZE_FLAG), "NCryptImportKey");
+    require(sweep.added().empty(), "NCryptFinalizeKey'den önce token'da nesne oluştu");
+    DWORD usage = NCRYPT_ALLOW_DECRYPT_FLAG;
+    require_ok(NCryptSetProperty(k.h, NCRYPT_KEY_USAGE_PROPERTY, reinterpret_cast<PBYTE>(&usage), sizeof usage, NCRYPT_SILENT_FLAG),
+               "NCRYPT_KEY_USAGE_PROPERTY");
+    require_ok(NCryptFinalizeKey(k.h, NCRYPT_SILENT_FLAG), "NCryptFinalizeKey");
+    const auto detail = check_pair(pair_from(sweep.added()), CKK_RSA, 2048, Role::Decrypt, true);
+    require(key_usage(k.h) == NCRYPT_ALLOW_DECRYPT_FLAG, "NCRYPT_KEY_USAGE_PROPERTY şifre çözme değil");
+    return detail + "; rol: şifre çözme";
+  });
 }
 void delete_tests() {
   for (const CK_KEY_TYPE type : {CKK_RSA, CKK_EC})
@@ -710,6 +933,21 @@ void delete_tests() {
       require(status != ERROR_SUCCESS, "silinen anahtar yeniden açılabildi");
       return "private ve public nesne silindi; yeniden açma: " + code(status);
     });
+  // Yarıda kalmış silme: özel nesne silinmiş, açık nesne sahipsiz kalmış. NCryptDeleteKey
+  // yeniden denendiğinde kalan açık nesneyi silip işi tamamlayabilmeli.
+  run("Silme C_DestroyObject", "Yarıda kalmış silme tamamlanabilmeli (özel nesne yok, açık nesne kalmış)", [&] {
+    Sweep sweep(*token);
+    Bytes id = {0xdd}; const auto tail = random_bytes(3); id.insert(id.end(), tail.begin(), tail.end());
+    token->generate_pair(id, "mt-delete", CKK_EC, 256, Role::Sign, false);
+    const auto name = bridge::wide(pkcs11::hex(id));
+    NKey k; open_required(name, k);
+    const auto priv = token->by_id(CKO_PRIVATE_KEY, id);
+    require(priv.size() == 1 && token->destroy(priv[0]) == CKR_OK, "özel nesne test için silinemedi");
+    require_ok(NCryptDeleteKey(k.h, NCRYPT_SILENT_FLAG), "NCryptDeleteKey");
+    k.h = 0;  // NCryptDeleteKey başarılı olunca tanıtıcıyı da serbest bırakır.
+    require(token->by_id(CKO_PUBLIC_KEY, id).empty(), "sahipsiz açık nesne token'da hâlâ duruyor");
+    return std::string("sahipsiz açık nesne silindi");
+  });
 }
 void wrap_tests() {
   for (const auto& s : transport)
@@ -744,6 +982,44 @@ void wrap_tests() {
     NKey k; open_required(rsa_sign[0].name, k); DWORD n = 0;
     return refused(NCryptExportKey(k.h, kek.h, contract::wrap_blob, nullptr, nullptr, 0, &n, NCRYPT_SILENT_FLAG), "wrap");
   });
+  // Adım 6: bozulmuş taşıma verisi ve taşınan anahtarın yeniden taşınması.
+  auto wrap_key = [&](NCRYPT_KEY_HANDLE key, NCRYPT_KEY_HANDLE kek, Bytes& out) {
+    DWORD n = 0;
+    auto status = NCryptExportKey(key, kek, contract::wrap_blob, nullptr, nullptr, 0, &n, NCRYPT_SILENT_FLAG);
+    if (status) return status;
+    out.resize(n);
+    status = NCryptExportKey(key, kek, contract::wrap_blob, nullptr, out.data(), n, &n, NCRYPT_SILENT_FLAG);
+    if (!status) out.resize(n);
+    return status;
+  };
+  auto unwrap_key = [&](NCRYPT_KEY_HANDLE kek, const Bytes& wrapped, NameBuffer& label, NKey& k) {
+    return NCryptImportKey(provider, kek, contract::wrap_blob, &label.desc, &k.h, const_cast<PBYTE>(wrapped.data()),
+                           static_cast<DWORD>(wrapped.size()), NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG);
+  };
+  run("Wrap/Unwrap CKM_AES_KEY_WRAP_KWP", "Bozulmuş sarılmış veri reddedilmeli; token'da nesne kalmamalı", [&] {
+    need(transport[0]);
+    NKey kek; if (const auto opened = open_key(contract::trusted_kek, kek)) throw Missing("güvenilir KEK (e1) CNG'den açılamıyor: " + code(opened));
+    NKey k; open_required(transport[0].name, k);
+    Bytes wrapped; require_ok(wrap_key(k.h, kek.h, wrapped), "wrap");
+    wrapped[wrapped.size() - 5] ^= 1;  // sarılmış özel anahtarın içinde bir bit
+    Sweep sweep(*token); NKey unwrapped; NameBuffer label(unique_name(L"mt-unw-"));
+    const auto status = unwrap_key(kek.h, wrapped, label, unwrapped);
+    const auto left = sweep.added().size();
+    require(left == 0, "ret sonrası token'da " + std::to_string(left) + " nesne kaldı");
+    return refused(status, "bozulmuş sarılmış veri");
+  });
+  run("Wrap/Unwrap CKM_AES_KEY_WRAP_KWP", "Taşınan anahtar yeniden taşınamaz (açılan anahtar EXTRACTABLE=FALSE)", [&] {
+    need(transport[0]);
+    NKey kek; if (const auto opened = open_key(contract::trusted_kek, kek)) throw Missing("güvenilir KEK (e1) CNG'den açılamıyor: " + code(opened));
+    NKey k; open_required(transport[0].name, k);
+    Bytes wrapped; require_ok(wrap_key(k.h, kek.h, wrapped), "wrap");
+    Sweep sweep(*token); NKey unwrapped; NameBuffer label(unique_name(L"mt-unw-"));
+    require_ok(unwrap_key(kek.h, wrapped, label, unwrapped), "unwrap");
+    const auto pair = pair_from(sweep.added());
+    require(token->flag(pair.priv, CKA_EXTRACTABLE) == false, "açılan anahtarda CKA_EXTRACTABLE TRUE");
+    Bytes again;
+    return refused(wrap_key(unwrapped.h, kek.h, again), "açılan anahtarın yeniden wrap'i");
+  });
   run("Wrap/Unwrap CKM_AES_KEY_WRAP_KWP", "KEK olmadan özel anahtar dışa aktarma reddedilmeli", [&] {
     need(transport[0]);
     NKey k; open_required(transport[0].name, k); DWORD n = 0;
@@ -773,7 +1049,7 @@ void excluded_tests() {
     const auto blob = export_public(k.h);
     const auto cipher = bcrypt_encrypt(blob, bcrypt_padding, bcrypt_flags, random_bytes(size));
     Bytes out;
-    return refused(decrypt(k.h, cipher, ncrypt_padding, ncrypt_flags, out), "şifre çözme") + vacuous(supports_decrypt, "şifre çözme");
+    return refused(decrypt(k.h, cipher, ncrypt_padding, ncrypt_flags, out), "şifre çözme") + decrypt_note();
   };
   run(group, "PKCS#1 v1.5 ile şifre çözme (CKM_RSA_PKCS decrypt)", [&] {
     return refuse_decrypt(nullptr, BCRYPT_PAD_PKCS1, nullptr, NCRYPT_PAD_PKCS1_FLAG, 32);
@@ -783,7 +1059,7 @@ void excluded_tests() {
     need(rsa_decrypt[0]); NKey k; open_required(rsa_decrypt[0].name, k);
     const auto cipher = bcrypt_encrypt(export_public(k.h), nullptr, BCRYPT_PAD_NONE, raw);
     Bytes out;
-    return refused(decrypt(k.h, cipher, nullptr, NCRYPT_NO_PADDING_FLAG, out), "şifre çözme") + vacuous(supports_decrypt, "şifre çözme");
+    return refused(decrypt(k.h, cipher, nullptr, NCRYPT_NO_PADDING_FLAG, out), "şifre çözme") + decrypt_note();
   });
   run(group, "SHA-1 ile OAEP şifre çözme", [&] {
     BCRYPT_OAEP_PADDING_INFO oaep{BCRYPT_SHA1_ALGORITHM, nullptr, 0};
@@ -817,7 +1093,11 @@ void excluded_tests() {
                                  static_cast<DWORD>(out.size()), &n, NCRYPT_SILENT_FLAG), "simetrik şifreleme");
   });
   run(group, "RSA-8192 anahtarla imza (liste 2048–4096 diyor)", [&] {
-    return refuse_sign(rsa_8192, pkcs1(BCRYPT_SHA256_ALGORITHM), 32);
+    // Refusing to open an out-of-range key is as good as refusing to sign with it.
+    need(rsa_8192); NKey k;
+    if (const auto opened = open_key(rsa_8192.name, k)) return "anahtar açılırken reddedildi: " + code(opened);
+    auto pad = pkcs1(BCRYPT_SHA256_ALGORITHM); Bytes sig;
+    return refused(sign(k.h, pad, random_bytes(32), sig), "imza");
   });
 }
 
@@ -938,6 +1218,17 @@ int tests(Token& t, const std::string& module_path, const std::string& label, co
   specs.push_back(rsa_8192);
   for (const auto& s : specs) if (!t.by_id(CKO_PRIVATE_KEY, id_of(s.name)).empty()) available.insert(s.name);
   if (available.empty()) std::cerr << "Uyarı: hazırlanmış test anahtarı bulunamadı; önce --provision çalıştırın.\n";
+  // Token'ın kendisi SHA-256'lı OAEP'i desteklemiyorsa OAEP satırları KALDI değil ATLANDI olur.
+  if (available.count(rsa_decrypt[0].name)) {
+    const auto objects = t.by_id(CKO_PRIVATE_KEY, id_of(rsa_decrypt[0].name));
+    if (objects.size() == 1) {
+      const auto rv = t.probe_oaep_sha256(objects[0]);
+      if (rv == CKR_ARGUMENTS_BAD || rv == CKR_MECHANISM_PARAM_INVALID || rv == CKR_MECHANISM_INVALID) {
+        token_oaep_sha2 = false; token_oaep_note = "C_DecryptInit: " + code(static_cast<long>(rv));
+        std::cerr << "Not: token SHA-256 ile OAEP'i kabul etmiyor (" << token_oaep_note << "); OAEP satırları ATLANDI olacak.\n";
+      }
+    }
+  }
 
   std::wstring lower(bridge::wide(module_path));
   for (auto& c : lower) c = static_cast<wchar_t>(towlower(c));
@@ -947,6 +1238,7 @@ int tests(Token& t, const std::string& module_path, const std::string& label, co
   public_export_tests();
   oaep_tests();
   role_tests();
+  name_tests();
   generation_tests();
   import_tests();
   delete_tests();

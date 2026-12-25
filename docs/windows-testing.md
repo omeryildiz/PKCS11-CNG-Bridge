@@ -57,7 +57,10 @@ decryption, key generation, import, deletion, AES-KWP wrap/unwrap, public export
 and refusal of out-of-scope algorithms. Results are checked independently with
 BCrypt (public keys only) and by reading token attributes through PKCS#11.
 Features the bridge does not implement yet are reported as `HENUZ YOK`, not as
-failures. Interface choices for those features are collected in the `contract`
+failures. A recorded run (Windows 11, SoftHSM2 2.5.0) gave 106 passed, 0 failed,
+0 not yet implemented and 13 skipped. The skipped rows are SHA-2 OAEP, which SoftHSM 2.5
+does not accept, and ECDSA truncation, which passes with the strict shim; see
+compatibility.md. Interface choices for those features are collected in the `contract`
 section at the top of `tests/windows/mechanism_tests.cpp`.
 
 Use a disposable test token only: the tool creates and destroys objects and needs
@@ -72,8 +75,23 @@ the SO PIN to create a trusted KEK. Run as a normal user after `install.ps1`:
 `--provision --skip-8192` omits the slow RSA-8192 key used to check the
 2048–4096 size limit. `--strict` also fails on `HENUZ YOK`. PINs are read from
 the console only, passed with `NCRYPT_PIN_PROPERTY`, and every call is silent;
-a PIN dialog during the run is a defect. The ECDSA truncation row needs a module
-that rejects digests longer than the curve; SoftHSM truncates them itself.
+a PIN dialog during the run is a defect.
+
+The ECDSA truncation row needs a module that rejects digests longer than the
+curve; SoftHSM truncates them itself. The build produces such a test module,
+`strict-ecdsa-shim.dll`, which forwards to the module named by
+`STRICT_ECDSA_SHIM_TARGET`. Reinstall with the shim as the module, run the
+matrix with the variable set, then reinstall with the real module:
+
+```powershell
+# elevated, after uninstall.ps1:
+.\scripts\install.ps1 -ModulePath C:\path\build\strict-ecdsa-shim.dll -TokenLabel 'Token Label' -BuildDirectory C:\path\build
+# normal user:
+$env:STRICT_ECDSA_SHIM_TARGET = 'C:\SoftHSM2\lib\softhsm2-x64.dll'
+.\build\bridge-mechanism-tests.exe --report mechanism-report-strict.md
+```
+
+The shim is a test tool only; never configure it for production use.
 
 ## Uninstall and lifecycle
 

@@ -2,9 +2,13 @@
 
 ## 1. Ön koşullar ve kapsam
 
-Bu sürüm mevcut RSA (2048–16384 bit) ve ECDSA (P-256/P-384/P-521) anahtarlarıyla
-imzalama içindir. Anahtarları üreticinin aracıyla veya test ortamında SoftHSM ile
-önceden oluşturun. Bridge anahtar üretmez, ithal etmez ve özel anahtar dışa aktarmaz.
+Bu sürüm mevcut RSA (2048–4096 bit) ve ECDSA (P-256/P-384/P-521) anahtarlarıyla
+imzalama içindir. Anahtarlar üreticinin aracıyla, test ortamında SoftHSM ile ya da
+CNG üzerinden (`NCryptCreatePersistedKey` + `NCryptFinalizeKey`) token'da üretilebilir
+ve `NCryptDeleteKey` ile silinebilir. `NCryptImportKey` ile PKCS#8 ya da BCRYPT özel
+anahtar blob'u token'a aktarılabilir. Taşınabilir olarak üretilmiş bir anahtar, güvenilir
+bir AES KEK ile sarılarak başka bir token'a taşınabilir. Bridge özel anahtarı hiçbir zaman
+düz metin olarak dışa aktarmaz.
 
 Açık ve özel anahtar nesneleri aynı, boş olmayan `CKA_ID` değerine sahip olmalıdır.
 Aynı ID'ye sahip birden fazla açık/özel anahtar belirsizdir ve reddedilir. Açık
@@ -137,7 +141,7 @@ CNG çağrı sırası:
 
 ```text
 NCryptOpenStorageProvider("PKCS11 CNG Bridge")
-NCryptOpenKey(hex CKA_ID, NCRYPT_MACHINE_KEY_FLAG)
+NCryptOpenKey(hex CKA_ID veya benzersiz CKA_LABEL, NCRYPT_MACHINE_KEY_FLAG)
 [isteğe bağlı] NCryptSetProperty(NCRYPT_PIN_PROPERTY, UTF-16 PIN + sonlandırıcı)
 NCryptSignHash(..., önce boyut sorgusu, sonra çıktı buffer'ı)
 NCryptFreeObject(key)
@@ -209,7 +213,8 @@ yeniden başlatın; bridge modül nesnelerini proses ömrü boyunca paylaşır.
 |---|---|
 | Modül yüklenemiyor | Mutlak yol, dosya/bağımlılıklar, x64 mimari, erişim izinleri |
 | Token yok veya etiket belirsiz | Tam etiket, token bağlantısı, aynı etiketli ikinci token |
-| Anahtar bulunamadı | Hex CKA_ID, eşleşen açık/özel nesneler, görünür açık anahtar |
+| Anahtar bulunamadı | Hex CKA_ID veya etiket, aynı etiketli ikinci anahtar, eşleşen açık/özel nesneler, görünür açık anahtar |
+| İmzada `NTE_PERM` | Açık anahtarda `CKA_VERIFY`, özel anahtarda `CKA_SIGN` TRUE olmalı (yalnızca şifre çözme anahtarı imza atamaz) |
 | `NTE_SILENT_CONTEXT` | Aynı proseste önce PIN property'siyle login |
 | `SCARD_W_WRONG_CHV` / `SCARD_W_CHV_BLOCKED` | Yanlış/kilitli PIN; otomatik yeniden denemeyin |
 | `NTE_NOT_SUPPORTED` | Mekanizma, eğri, always-authenticate veya kapsam dışı işlem |

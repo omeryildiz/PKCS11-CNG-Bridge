@@ -14,13 +14,26 @@ Modules remain loaded until process exit; only initialization owned by the bridg
 is finalized. External code must not independently finalize a module while it
 is in use by the bridge.
 
-Keys are addressed by CKA_ID. Public objects provide RSA modulus/exponent or DER
+Keys are addressed by CKA_ID, or by a unique CKA_LABEL when no key has the
+requested name as its hex ID. The key role comes from the public object (CKA_VERIFY,
+CKA_ENCRYPT); a key without the signing role is refused before login. Public objects provide RSA modulus/exponent or DER
 EC parameters/point. Private handles are resolved in the signing session, with
 type and CKA_SIGN checked before C_SignInit/C_Sign. RSA PKCS#1 v1.5 signing builds
 DigestInfo for CKM_RSA_PKCS; PSS passes typed CK_RSA_PKCS_PSS_PARAMS with matching
 hash/MGF and validates the salt bound; ECDSA returns fixed-width r||s unchanged.
 No private key is read, exported or used by software in the bridge. Public
 verification in Windows uses BCrypt with the exported public key only.
+
+Key management uses a read/write session that is opened only when it is needed.
+- Generation uses C_GenerateKeyPair; deletion uses C_DestroyObject.
+- RSA-OAEP decryption runs in the token.
+- Import parses the caller's PKCS#8 or BCRYPT blob and writes it with C_CreateObject.
+  The parsed material is wiped, and the key is never used in software.
+- Transport wraps and unwraps in the token with a trusted AES KEK
+  (CKM_AES_KEY_WRAP_PAD). Only the wrapped form leaves the token.
+
+New keys get a 16-byte CKA_ID from C_GenerateRandom, the CNG name as CKA_LABEL,
+CKA_SENSITIVE=TRUE and a single role.
 
 The portable algorithm registry remains a separately tested request/mechanism
 helper. The backend performs its own input and token capability checks at the
