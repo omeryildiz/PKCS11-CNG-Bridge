@@ -79,6 +79,10 @@ prompt interactively. Silent callers must arrange login first.
 | PKCS#1 v1.5/raw RSA decryption, agreement, plaintext private export | Explicitly unsupported |
 | Always-authenticate keys, PIN pads, hotplug recovery | Unsupported |
 
+For a small windowed sample application that lists keys, generates keys and signs
+files through CNG only, see [examples/cng-demo](examples/cng-demo/README.md)
+(Turkish UI and guide).
+
 See [implementation steps](IMPLEMENTATION_PLAN.md), [architecture](docs/architecture.md),
 [configuration](docs/configuration.md), [Windows acceptance](docs/windows-testing.md)
 and [compatibility evidence](docs/compatibility.md).
