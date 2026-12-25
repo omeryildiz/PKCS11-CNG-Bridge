@@ -67,6 +67,28 @@ struct Module {
   }
   ~Module() { if (initialized) f->C_Finalize(nullptr); }
 };
+std::vector<CK_SLOT_ID> present_slots(CK_FUNCTION_LIST_PTR f) {
+  constexpr int attempts = 5;          // liste her denemede değişirse vazgeçilir; sonsuz döngü yok
+  constexpr CK_ULONG max_slots = 4096; // ayrılacak belleğin üst sınırı
+  for (int attempt = 0; attempt < attempts; ++attempt) {
+    CK_ULONG needed = 0;
+    check(f->C_GetSlotList(CK_TRUE, nullptr, &needed), "C_GetSlotList(size)");
+    if (needed == 0) throw Error(CKR_TOKEN_NOT_PRESENT, "no token present");
+    if (needed > max_slots) throw Error(CKR_GENERAL_ERROR, "slot count");
+    std::vector<CK_SLOT_ID> slots(needed);
+    // Kapasite ayrı tutulur: modül count'u değiştirse de ayrılan alan bellidir.
+    CK_ULONG count = needed;
+    const CK_RV rv = f->C_GetSlotList(CK_TRUE, slots.data(), &count);
+    if (rv == CKR_BUFFER_TOO_SMALL) continue;  // iki sorgu arasında token takıldı: baştan sor
+    check(rv, "C_GetSlotList");
+    // Başarılı dönüşte kapasiteden büyük sayı tutarsızdır; ona göre indeksleme yapılmaz.
+    if (count > needed) throw Error(CKR_GENERAL_ERROR, "slot count exceeds buffer");
+    if (count == 0) throw Error(CKR_TOKEN_NOT_PRESENT, "no token present");
+    slots.resize(count);  // token çıkarıldıysa liste kısalmış olabilir
+    return slots;
+  }
+  throw Error(CKR_GENERAL_ERROR, "slot list kept changing");
+}
 namespace {
 // Retain modules until process exit: repeated provider opens cannot race C_Finalize.
 std::shared_ptr<Module> acquire(const std::string& path) {
@@ -84,17 +106,13 @@ Backend::Backend(const std::string& path, const std::string& label) : module_(ac
   if (label.empty()) throw std::invalid_argument("token label required");
   std::lock_guard<std::mutex> lock(module_->mutex);
   auto f = module_->f;
-  CK_ULONG count = 0;
-  check(f->C_GetSlotList(CK_TRUE, nullptr, &count), "C_GetSlotList");
-  if (count > 4096) throw Error(CKR_GENERAL_ERROR, "slot count");
-  std::vector<CK_SLOT_ID> slots(count);
-  check(f->C_GetSlotList(CK_TRUE, slots.data(), &count), "C_GetSlotList");
+  // Yalnızca modülün gerçekten doldurduğu slotlar dolaşılır (bkz. present_slots).
   bool found = false;
-  for (CK_ULONG i = 0; i < count; ++i) {
-    CK_TOKEN_INFO info{}; check(f->C_GetTokenInfo(slots[i], &info), "C_GetTokenInfo");
+  for (const CK_SLOT_ID slot : present_slots(f)) {
+    CK_TOKEN_INFO info{}; check(f->C_GetTokenInfo(slot, &info), "C_GetTokenInfo");
     if (trim(info.label, sizeof info.label) == label) {
       if (found) throw std::runtime_error("ambiguous token label");
-      found = true; slot_ = slots[i];
+      found = true; slot_ = slot;
     }
   }
   if (!found) throw Error(CKR_TOKEN_NOT_PRESENT, "token selection");

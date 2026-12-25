@@ -4,6 +4,7 @@
 #include <wincred.h>
 #include "pkcs11/backend.h"
 #include <algorithm>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -28,14 +29,29 @@ struct Pending {
   // içeriği. Boşsa FinalizeKey yeni anahtar üretir, doluysa bunu token'a yazar.
   std::shared_ptr<pkcs11::ImportedKey> material;
 };
-struct Key { std::shared_ptr<Provider> provider; pkcs11::Key value; std::wstring name; std::optional<Pending> pending; };
+// Thread güvenliği: anahtarın değişebilen kısmı. FinalizeKey bekleyen anahtarı gerçek
+// anahtara çevirir; busy, bu dönüşüm (ya da silme) sürerken ayar değişikliğini engeller.
+struct KeyState { pkcs11::Key value; std::optional<Pending> pending; bool busy = false; };
+// Anahtar tanıtıcısı. Tabloda shared_ptr ile tutulur: tanıtıcı serbest bırakılsa bile
+// başlamış bir işlem kendi referansıyla güvenle biter. owner, sahibi olan sağlayıcı tanıtıcısı.
+struct Key {
+  std::shared_ptr<Provider> provider; NCRYPT_PROV_HANDLE owner = 0; std::wstring name;
+  std::mutex mutex;  // yalnızca state için; altında token işlemi ya da PIN penceresi olmaz
+  KeyState state;
+  KeyState snapshot() { std::lock_guard<std::mutex> lock(mutex); return state; }
+};
 struct Enumeration { NCRYPT_PROV_HANDLE provider; std::vector<pkcs11::Key> keys; std::size_t next = 0; };
+// Thread güvenliği: handles_mutex yalnızca aşağıdaki kayıt tablolarını korur ve kısa süre
+// tutulur. Altında token (PKCS#11) çağrısı, PIN penceresi, BCrypt ya da registry işi yapılmaz.
 std::mutex handles_mutex;
 std::map<NCRYPT_PROV_HANDLE, std::shared_ptr<Provider>> providers;
-std::map<NCRYPT_KEY_HANDLE, Key> keys;
-std::map<void*, std::unique_ptr<Enumeration>> enumerations;
+std::map<NCRYPT_KEY_HANDLE, std::shared_ptr<Key>> keys;
+std::map<void*, std::shared_ptr<Enumeration>> enumerations;
 std::set<void*> buffers;
 ULONG_PTR next_handle = 1;
+// Ad kontrolü ile anahtarın token'da oluşturulmasını birlikte korur; böylece iki thread aynı
+// adla anahtar oluşturamaz. PIN penceresi bu kilit tutulurken açılmaz (bkz. create_named).
+std::mutex naming_mutex;
 SECURITY_STATUS status(CK_RV rv) {
   switch (rv) {
     case CKR_ARGUMENTS_BAD: case CKR_MECHANISM_PARAM_INVALID: return NTE_INVALID_PARAMETER;
@@ -58,28 +74,51 @@ SECURITY_STATUS status(CK_RV rv) {
     default: return NTE_INTERNAL_ERROR;
   }
 }
-// Serialize handle lifetime and catch every C++ exception at the ABI boundary.
+// Catch every C++ exception at the ABI boundary.
+// Thread güvenliği: burada artık kilit alınmaz; her yardımcı kayıt tablosuna dokunduğu
+// kısa bölümde handles_mutex'i kendisi alır.
 template<class F> SECURITY_STATUS boundary(F&& f) noexcept {
-  try { std::lock_guard<std::mutex> lock(handles_mutex); return f(); }
+  try { return f(); }
   catch (const pkcs11::Error& e) { return status(e.value); }
   catch (const std::bad_alloc&) { return NTE_NO_MEMORY; }
   catch (const std::invalid_argument&) { return NTE_INVALID_PARAMETER; }
   catch (...) { return NTE_INTERNAL_ERROR; }
 }
-std::shared_ptr<Provider> provider(NCRYPT_PROV_HANDLE h) {
+// Kilidi çağıran tutar.
+std::shared_ptr<Provider> provider_locked(NCRYPT_PROV_HANDLE h) {
   const auto it = providers.find(h); if (it == providers.end()) throw NTE_INVALID_HANDLE;
   return it->second;
 }
-Key& key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h) {
+// Sağlayıcının güçlü referansı: tanıtıcı bu arada serbest bırakılsa da nesne yaşar.
+std::shared_ptr<Provider> provider(NCRYPT_PROV_HANDLE h) {
+  std::lock_guard<std::mutex> lock(handles_mutex); return provider_locked(h);
+}
+// Anahtarın güçlü referansı. Anahtar bu sağlayıcı tanıtıcısına ait olmalı ve sağlayıcı
+// hâlâ açık olmalı.
+std::shared_ptr<Key> key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h) {
+  std::lock_guard<std::mutex> lock(handles_mutex);
   const auto it = keys.find(h);
-  if (it == keys.end() || it->second.provider != provider(p)) throw NTE_INVALID_HANDLE;
+  if (it == keys.end() || it->second->owner != p || provider_locked(p) != it->second->provider) throw NTE_INVALID_HANDLE;
   return it->second;
 }
+// Kullanıma hazır anahtar: tanıtıcının referansı ve anahtar değerinin o anki kopyası.
+struct Ready { std::shared_ptr<Key> key; pkcs11::Key value; Provider& provider() const { return *key->provider; } };
 // FinalizeKey çağrılmamış (henüz token'da olmayan) anahtarla imza/dışa aktarma yapılamaz.
-Key& ready(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h) {
-  auto& k = key(p, h);
-  if (k.pending) throw static_cast<SECURITY_STATUS>(NTE_BAD_KEY_STATE);
-  return k;
+Ready ready(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h) {
+  auto k = key(p, h); auto state = k->snapshot();
+  if (state.pending) throw static_cast<SECURITY_STATUS>(NTE_BAD_KEY_STATE);
+  return {std::move(k), std::move(state.value)};
+}
+// İki aşamalı işlemlerin (önce token, sonra kayıt) sonunda yeni anahtar tanıtıcısını yayınlar.
+// Sağlayıcı bu arada kapatıldıysa tanıtıcı açılmaz (token'daki kalıcı anahtar yerinde kalır).
+ULONG_PTR handle();
+SECURITY_STATUS publish(NCRYPT_PROV_HANDLE p, const std::shared_ptr<Provider>& owner, const std::wstring& name,
+                        KeyState state, NCRYPT_KEY_HANDLE* out) {
+  auto k = std::make_shared<Key>(); k->provider = owner; k->owner = p; k->name = name; k->state = std::move(state);
+  std::lock_guard<std::mutex> lock(handles_mutex);
+  const auto it = providers.find(p);
+  if (it == providers.end() || it->second != owner) return NTE_INVALID_HANDLE;
+  const auto h = handle(); keys.emplace(h, std::move(k)); *out = h; return ERROR_SUCCESS;
 }
 // Throwing Windows error codes is confined to these helpers and translated below.
 template<class F> SECURITY_STATUS call(F&& f) noexcept {
@@ -94,6 +133,7 @@ std::wstring setting(LPCWSTR name) {
   if (rc != ERROR_SUCCESS || bytes < sizeof(wchar_t) || !text[0]) throw static_cast<SECURITY_STATUS>(NTE_PROV_DLL_NOT_FOUND);
   return text;
 }
+// handles_mutex'i çağıran tutar.
 ULONG_PTR handle() {
   if (!next_handle || next_handle == std::numeric_limits<ULONG_PTR>::max()) throw std::bad_alloc();
   return next_handle++;
@@ -109,6 +149,7 @@ SECURITY_STATUS output(const void* data, std::size_t size, PBYTE out, DWORD capa
 SECURITY_STATUS text_output(const std::wstring& s, PBYTE out, DWORD cap, DWORD* result) {
   return output(s.c_str(), (s.size() + 1) * sizeof(wchar_t), out, cap, result);
 }
+// handles_mutex'i çağıran tutar (buffers tablosu).
 PBYTE allocate(std::size_t size) {
   auto p = static_cast<PBYTE>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size));
   if (!p) throw std::bad_alloc();
@@ -142,6 +183,8 @@ SECURITY_STATUS WINAPI open_provider(NCRYPT_PROV_HANDLE* out, LPCWSTR name, DWOR
     flags(f, 0); if (!out || !equal(name, bridge::provider_name)) return NTE_INVALID_PARAMETER; *out = 0;
     auto p = std::make_shared<Provider>();
     p->backend = std::make_shared<pkcs11::Backend>(bridge::utf8(setting(L"ModulePath")), bridge::utf8(setting(L"TokenLabel")));
+    // Registry okuması ve modül/oturum açılışı kilit dışında; yalnızca kayıt kilit altında.
+    std::lock_guard<std::mutex> lock(handles_mutex);
     const auto h = handle(); providers.emplace(h, p); *out = h; return ERROR_SUCCESS;
   });
 }
@@ -155,19 +198,37 @@ SECURITY_STATUS WINAPI open_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE* out, LP
     // Anahtarın adı, onu yeniden açacak ad olmalı: etiketle bulunduysa etiket,
     // ID ile bulunduysa küçük harfli hex CKA_ID (eski davranış).
     const auto stored = value.label == requested ? std::wstring(name) : bridge::wide(pkcs11::hex(value.id));
-    const auto h = handle(); keys.emplace(h, Key{owner, value, stored}); *out = h; return ERROR_SUCCESS;
+    return publish(p, owner, stored, KeyState{value}, out);
   });
 }
+// Serbest bırakma: kayıt kısa kilit altında tablodan çıkarılır; son referans (Backend
+// kapanışı, C_CloseSession) kilit bırakıldıktan sonra `removed` yok olurken çalışır.
 SECURITY_STATUS WINAPI free_provider(NCRYPT_PROV_HANDLE p) {
-  return call([&]() -> SECURITY_STATUS { return providers.erase(p) ? ERROR_SUCCESS : NTE_INVALID_HANDLE; });
+  return call([&]() -> SECURITY_STATUS {
+    std::shared_ptr<Provider> removed;
+    std::lock_guard<std::mutex> lock(handles_mutex);
+    const auto it = providers.find(p); if (it == providers.end()) return NTE_INVALID_HANDLE;
+    removed = std::move(it->second); providers.erase(it); return ERROR_SUCCESS;
+  });
 }
+// Sağlayıcı önce kapatılmış olsa da anahtar tanıtıcısı (doğru sahiple) serbest bırakılabilir;
+// aksi hâlde tabloda sonsuza dek kalırdı.
 SECURITY_STATUS WINAPI free_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE k) {
-  return call([&]() -> SECURITY_STATUS { key(p, k); keys.erase(k); return ERROR_SUCCESS; });
+  return call([&]() -> SECURITY_STATUS {
+    std::shared_ptr<Key> removed;
+    std::lock_guard<std::mutex> lock(handles_mutex);
+    const auto it = keys.find(k); if (it == keys.end() || it->second->owner != p) return NTE_INVALID_HANDLE;
+    removed = std::move(it->second); keys.erase(it); return ERROR_SUCCESS;
+  });
 }
 SECURITY_STATUS WINAPI free_buffer(PVOID p) {
   return call([&]() -> SECURITY_STATUS {
-    if (enumerations.erase(p)) return ERROR_SUCCESS;
-    if (!buffers.erase(p)) return NTE_INVALID_PARAMETER;
+    std::shared_ptr<Enumeration> removed;
+    {
+      std::lock_guard<std::mutex> lock(handles_mutex);
+      if (const auto it = enumerations.find(p); it != enumerations.end()) { removed = std::move(it->second); enumerations.erase(it); return ERROR_SUCCESS; }
+      if (!buffers.erase(p)) return NTE_INVALID_PARAMETER;
+    }
     HeapFree(GetProcessHeap(), 0, p); return ERROR_SUCCESS;
   });
 }
@@ -185,7 +246,11 @@ SECURITY_STATUS WINAPI get_provider(NCRYPT_PROV_HANDLE p, LPCWSTR property, PBYT
 }
 SECURITY_STATUS WINAPI get_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, LPCWSTR property, PBYTE out, DWORD cap, DWORD* result, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
-    flags(f); auto& k = key(p, h); if (!property) return NTE_INVALID_PARAMETER;
+    flags(f); const auto handle_ref = key(p, h); if (!property) return NTE_INVALID_PARAMETER;
+    // Thread güvenliği: anahtarın o anki durumunun kopyasıyla çalışılır.
+    struct View { std::wstring name; std::shared_ptr<Provider> provider; pkcs11::Key value; std::optional<Pending> pending; };
+    auto state = handle_ref->snapshot();
+    const View k{handle_ref->name, handle_ref->provider, std::move(state.value), std::move(state.pending)};
     if (equal(property, NCRYPT_NAME_PROPERTY) || equal(property, NCRYPT_UNIQUE_NAME_PROPERTY)) return text_output(k.name, out, cap, result);
     // Bekleyen anahtar: yalnızca istenen ayarlar okunabilir.
     if (k.pending) {
@@ -263,9 +328,16 @@ SECURITY_STATUS configure(Pending& pending, LPCWSTR property, PBYTE input, DWORD
 }
 SECURITY_STATUS WINAPI set_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE k, LPCWSTR property, PBYTE input, DWORD size, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
-    auto& target = key(p, k);
-    if (target.pending && !equal(property, NCRYPT_PIN_PROPERTY)) return configure(*target.pending, property, input, size, f);
-    return login(*target.provider, property, input, size, f);
+    const auto target = key(p, k);
+    if (!equal(property, NCRYPT_PIN_PROPERTY)) {
+      // Ayar değişikliği yalnızca bellekte; anahtarın kendi kilidi altında yapılır.
+      std::lock_guard<std::mutex> lock(target->mutex);
+      if (target->state.pending) {
+        if (target->state.busy) return NTE_BAD_KEY_STATE;  // FinalizeKey ya da silme sürüyor
+        return configure(*target->state.pending, property, input, size, f);
+      }
+    }
+    return login(*target->provider, property, input, size, f);
   });
 }
 SECURITY_STATUS WINAPI enum_keys(NCRYPT_PROV_HANDLE p, LPCWSTR scope, NCryptKeyName** out, PVOID* state, DWORD f) {
@@ -273,9 +345,14 @@ SECURITY_STATUS WINAPI enum_keys(NCRYPT_PROV_HANDLE p, LPCWSTR scope, NCryptKeyN
     flags(f, NCRYPT_SILENT_FLAG | NCRYPT_MACHINE_KEY_FLAG); auto owner = provider(p);
     if (!out || !state || (scope && *scope)) return NTE_INVALID_PARAMETER; *out = nullptr;
     if (!*state) {
-      auto e = std::make_unique<Enumeration>(); e->provider = p; e->keys = owner->backend->keys();
+      // Anahtar listesi token'dan kilit dışında alınır; sonra kısa kilit altında kaydedilir.
+      auto e = std::make_shared<Enumeration>(); e->provider = p; e->keys = owner->backend->keys();
+      std::lock_guard<std::mutex> lock(handles_mutex);
+      if (const auto it = providers.find(p); it == providers.end() || it->second != owner) return NTE_INVALID_HANDLE;
       auto ptr = e.get(); enumerations.emplace(ptr, std::move(e)); *state = ptr;
     }
+    // Bir sonraki öğe: yalnızca bellek işi, kısa kilit altında (FreeBuffer ile yarışmaz).
+    std::lock_guard<std::mutex> lock(handles_mutex);
     auto it = enumerations.find(*state); if (it == enumerations.end() || it->second->provider != p) return NTE_INVALID_PARAMETER;
     auto& e = *it->second; if (e.next == e.keys.size()) return NTE_NO_MORE_ITEMS;
     const auto& k = e.keys[e.next]; const auto name = bridge::wide(pkcs11::hex(k.id)); const std::wstring alg = algorithm(k);
@@ -292,7 +369,8 @@ SECURITY_STATUS WINAPI enum_algorithms(NCRYPT_PROV_HANDLE p, DWORD operations, D
     // Her algoritma için token'daki anahtarların rollerinden gelen işlemler:
     // imza rolü → imza, şifre çözme rolü (RSA) → asimetrik şifreleme.
     std::map<std::wstring, DWORD> names;
-    for (const auto& k : provider(p)->backend->keys()) {
+    const auto owner = provider(p);
+    for (const auto& k : owner->backend->keys()) {
       DWORD ops = (k.can_sign ? NCRYPT_SIGNATURE_OPERATION : 0u) | (k.can_decrypt ? NCRYPT_ASYMMETRIC_ENCRYPTION_OPERATION : 0u);
       if (operations) ops &= operations;
       if (ops) names[algorithm(k)] |= ops;
@@ -300,6 +378,7 @@ SECURITY_STATUS WINAPI enum_algorithms(NCRYPT_PROV_HANDLE p, DWORD operations, D
     if (names.empty()) return ERROR_SUCCESS;
     std::size_t size = names.size() * sizeof(NCryptAlgorithmName);
     for (const auto& entry : names) size += (entry.first.size() + 1) * sizeof(wchar_t);
+    std::lock_guard<std::mutex> lock(handles_mutex);  // allocate: buffers tablosu
     auto bytes = allocate(size); auto list = reinterpret_cast<NCryptAlgorithmName*>(bytes);
     auto text = reinterpret_cast<wchar_t*>(bytes + names.size() * sizeof(NCryptAlgorithmName)); std::size_t i = 0;
     for (const auto& [name, ops] : names) {
@@ -313,7 +392,8 @@ SECURITY_STATUS WINAPI enum_algorithms(NCRYPT_PROV_HANDLE p, DWORD operations, D
 SECURITY_STATUS WINAPI is_supported(NCRYPT_PROV_HANDLE p, LPCWSTR name, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
     flags(f); if (!name) return NTE_INVALID_PARAMETER;
-    for (const auto& k : provider(p)->backend->keys()) if ((k.can_sign || k.can_decrypt) && equal(name, algorithm(k))) return ERROR_SUCCESS;
+    const auto owner = provider(p);
+    for (const auto& k : owner->backend->keys()) if ((k.can_sign || k.can_decrypt) && equal(name, algorithm(k))) return ERROR_SUCCESS;
     return NTE_NOT_SUPPORTED;
   });
 }
@@ -346,15 +426,15 @@ Bytes transport_blob(const pkcs11::Key& k, const Bytes& wrapped) {
 SECURITY_STATUS WINAPI export_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, NCRYPT_KEY_HANDLE wrapping, LPCWSTR type,
     NCryptBufferDesc* parameters, PBYTE out, DWORD cap, DWORD* result, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
-    flags(f); auto& source = ready(p, h); const auto& k = source.value;
+    flags(f); const auto source = ready(p, h); const auto& k = source.value;
     // Adım 6: KEK verilmişse özel anahtar token'da sarılarak (wrap) dışa aktarılır.
     if (wrapping) {
       if (parameters || !result) return NTE_INVALID_PARAMETER;
       if (!equal(type, NCRYPT_PKCS8_PRIVATE_KEY_BLOB) || !asymmetric(k)) return NTE_NOT_SUPPORTED;
       if (!k.can_sign && !k.can_decrypt) return NTE_PERM;
-      const auto& kek = ready(p, wrapping).value;
+      const auto kek_ref = ready(p, wrapping); const auto& kek = kek_ref.value;
       if (asymmetric(kek)) return NTE_INVALID_PARAMETER;
-      const auto wrapped = with_login(*source.provider, f, [&] { return source.provider->backend->wrap(k, kek); });
+      const auto wrapped = with_login(source.provider(), f, [&] { return source.provider().backend->wrap(k, kek); });
       const auto blob = transport_blob(k, wrapped);
       return output(blob.data(), blob.size(), out, cap, result);
     }
@@ -385,7 +465,7 @@ SignParameters parameters(const pkcs11::Key& k, void* info, DWORD size, DWORD f)
   if (result.padding == "PSS" && result.salt > (k.bits - 1 + 7) / 8 - size - 2) throw static_cast<SECURITY_STATUS>(NTE_INVALID_PARAMETER);
   return result;
 }
-void prompt_login(Provider& p) {
+void show_pin_dialog(Provider& p) {
   struct Secret {
     wchar_t username[CREDUI_MAX_USERNAME_LENGTH + 1] = L"Token PIN";
     wchar_t password[CREDUI_MAX_PASSWORD_LENGTH + 1]{};
@@ -402,29 +482,77 @@ void prompt_login(Provider& p) {
   if (rc != ERROR_SUCCESS) throw static_cast<SECURITY_STATUS>(NTE_INTERNAL_ERROR);
   secret.pin = bridge::utf8(secret.password); p.backend->login(secret.pin);
 }
+// Thread güvenliği: aynı anda PIN isteyen thread'ler için tek pencere. Köprü prosesteki
+// tek yapılandırılmış token'a bağlanır ve giriş token geneli için geçerlidir; bu yüzden
+// koordinasyon proses geneli yapılır.
+// - Pencere açıkken PIN isteyen diğer thread'ler kendi pencerelerini açmaz; bu pencerenin
+//   sonucunu bekler. Başarılıysa işlemlerini yeniden dener; iptal ya da yanlış PIN ise aynı
+//   hatayı alır (yanlış PIN deneme hakları fazladan harcanmaz).
+// - Bekleme sırasında hiçbir kilit tutulmaz; ilgisiz işler etkilenmez.
+// - Pencereyi açan thread pencere açıkken (mesaj döngüsü üzerinden) yeniden PIN isterse
+//   kendini bekleyip kilitlenmemesi için hemen NTE_UI_REQUIRED alır.
+struct LoginGate {
+  std::mutex mutex;
+  std::condition_variable finished;
+  bool open = false;             // bir PIN penceresi şu an açık mı
+  DWORD owner = 0;               // pencereyi açan thread
+  unsigned long long round = 0;  // biten pencere sayısı
+  SECURITY_STATUS result = ERROR_SUCCESS;  // son pencerenin sonucu
+} login_gate;
+SECURITY_STATUS failure_status() {
+  try { throw; }
+  catch (SECURITY_STATUS s) { return s; }
+  catch (const pkcs11::Error& e) { return status(e.value); }
+  catch (const std::bad_alloc&) { return NTE_NO_MEMORY; }
+  catch (...) { return NTE_INTERNAL_ERROR; }
+}
+void prompt_login(Provider& p) {
+  std::unique_lock<std::mutex> lock(login_gate.mutex);
+  if (login_gate.open) {
+    if (login_gate.owner == GetCurrentThreadId()) throw static_cast<SECURITY_STATUS>(NTE_UI_REQUIRED);
+    const auto round = login_gate.round;
+    login_gate.finished.wait(lock, [round] { return login_gate.round != round; });
+    if (login_gate.result != ERROR_SUCCESS) throw login_gate.result;
+    return;  // diğer thread'in penceresiyle giriş yapıldı; çağıran işlemi yeniden dener
+  }
+  login_gate.open = true; login_gate.owner = GetCurrentThreadId();
+  lock.unlock();
+  SECURITY_STATUS result = ERROR_SUCCESS;
+  try { show_pin_dialog(p); }
+  catch (...) {
+    result = failure_status();
+    lock.lock();
+    login_gate.open = false; login_gate.owner = 0; ++login_gate.round; login_gate.result = result;
+    login_gate.finished.notify_all();
+    throw;
+  }
+  lock.lock();
+  login_gate.open = false; login_gate.owner = 0; ++login_gate.round; login_gate.result = result;
+  login_gate.finished.notify_all();
+}
 SECURITY_STATUS WINAPI sign_hash(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, void* info, PBYTE hash, DWORD size,
     PBYTE signature, DWORD capacity, DWORD* result, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
-    auto& k = ready(p, h); if (!hash || !result) return NTE_INVALID_PARAMETER;
+    const auto k = ready(p, h); if (!hash || !result) return NTE_INVALID_PARAMETER;
     // İmza rolü olmayan anahtar, boyut sorgusunda bile PIN istenmeden reddedilir.
     if (!k.value.can_sign) return NTE_PERM;
     const auto options = parameters(k.value, info, size, f); *result = static_cast<DWORD>(k.value.signature_size());
     // Size and insufficient-buffer queries never log in or consume a token operation.
     if (!signature) return ERROR_SUCCESS; if (capacity < *result) return NTE_BUFFER_TOO_SMALL;
     Bytes bytes;
-    try { bytes = k.provider->backend->sign(k.value, options.digest, options.padding, options.salt, Bytes(hash, hash + size)); }
+    try { bytes = k.provider().backend->sign(k.value, options.digest, options.padding, options.salt, Bytes(hash, hash + size)); }
     catch (const pkcs11::Error& e) {
       // Private objects may be hidden until login; retry once after an explicit PIN prompt.
       if (e.value != CKR_USER_NOT_LOGGED_IN || (f & NCRYPT_SILENT_FLAG)) throw;
-      prompt_login(*k.provider);
-      bytes = k.provider->backend->sign(k.value, options.digest, options.padding, options.salt, Bytes(hash, hash + size));
+      prompt_login(k.provider());
+      bytes = k.provider().backend->sign(k.value, options.digest, options.padding, options.salt, Bytes(hash, hash + size));
     }
     return output(bytes.data(), bytes.size(), signature, capacity, result);
   });
 }
 SECURITY_STATUS WINAPI verify_signature(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, void* info, PBYTE hash, DWORD size, PBYTE signature, DWORD signature_size, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
-    const auto& k = ready(p, h).value; if (!hash || !signature) return NTE_INVALID_PARAMETER;
+    const auto k = ready(p, h).value; if (!hash || !signature) return NTE_INVALID_PARAMETER;
     if (!asymmetric(k)) return NTE_NOT_SUPPORTED;  // Adım 6: KEK ile imza doğrulama yok
     const auto options = parameters(k, info, size, f); const auto blob = public_blob(k);
     struct PublicKey { BCRYPT_ALG_HANDLE alg = nullptr; BCRYPT_KEY_HANDLE key = nullptr;
@@ -453,7 +581,7 @@ std::size_t oaep_hash_size(const std::string& digest) { return digest == "SHA256
 SECURITY_STATUS WINAPI decrypt(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, PBYTE input, DWORD input_size, void* info,
     PBYTE out, DWORD capacity, DWORD* result, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
-    auto& k = ready(p, h); if (!input || !result) return NTE_INVALID_PARAMETER;
+    const auto k = ready(p, h); if (!input || !result) return NTE_INVALID_PARAMETER;
     // Şifre çözme rolü olmayan anahtar, PIN istenmeden reddedilir.
     if (k.value.type != CKK_RSA || !k.value.can_decrypt) return NTE_PERM;
     const auto digest = oaep_digest(info, f);
@@ -462,11 +590,11 @@ SECURITY_STATUS WINAPI decrypt(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, PBYTE 
     if (!out) { *result = static_cast<DWORD>(modulus_size - 2 * oaep_hash_size(digest) - 2); return ERROR_SUCCESS; }
     struct Plain { Bytes bytes; ~Plain() { if (!bytes.empty()) SecureZeroMemory(bytes.data(), bytes.size()); } } plain;
     const Bytes cipher(input, input + input_size);
-    try { plain.bytes = k.provider->backend->decrypt(k.value, digest, cipher); }
+    try { plain.bytes = k.provider().backend->decrypt(k.value, digest, cipher); }
     catch (const pkcs11::Error& e) {
       if (e.value != CKR_USER_NOT_LOGGED_IN || (f & NCRYPT_SILENT_FLAG)) throw;
-      prompt_login(*k.provider);
-      plain.bytes = k.provider->backend->decrypt(k.value, digest, cipher);
+      prompt_login(k.provider());
+      plain.bytes = k.provider().backend->decrypt(k.value, digest, cipher);
     }
     return output(plain.bytes.data(), plain.bytes.size(), out, capacity, result);
   });
@@ -476,7 +604,7 @@ SECURITY_STATUS WINAPI decrypt(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, PBYTE 
 SECURITY_STATUS WINAPI encrypt(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, PBYTE input, DWORD input_size, void* info,
     PBYTE out, DWORD capacity, DWORD* result, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
-    const auto& k = ready(p, h).value; if (!result || (!input && input_size)) return NTE_INVALID_PARAMETER;
+    const auto k = ready(p, h).value; if (!result || (!input && input_size)) return NTE_INVALID_PARAMETER;
     if (k.type != CKK_RSA || !k.can_decrypt) return NTE_PERM;
     const auto digest = oaep_digest(info, f);
     const std::size_t modulus_size = (k.bits + 7) / 8;
@@ -609,14 +737,19 @@ std::wstring import_name(const NCryptBufferDesc* list) {
   }
   return {};
 }
+// Thread güvenliği: ad kontrolü ile anahtarın token'da oluşturulması naming_mutex altında
+// birlikte yapılır, böylece iki thread aynı adla anahtar oluşturamaz. Giriş gerekirse kilit
+// istisnayla bırakılır, PIN ondan sonra sorulur ve yeniden denemede ad tekrar kontrol edilir.
+template<class F> pkcs11::Key create_named(Provider& p, const std::string& label, DWORD f, F&& create) {
+  return with_login(p, f, [&] {
+    std::lock_guard<std::mutex> lock(naming_mutex);
+    if (p.backend->name_taken(label)) throw static_cast<SECURITY_STATUS>(NTE_EXISTS);
+    return create();
+  });
+}
 // Ayrıştırılmış anahtarı token'a yazar; giriş yoksa ve sessiz değilse PIN bir kez sorulur.
 pkcs11::Key store(Provider& p, const pkcs11::ImportedKey& material, DWORD f) {
-  try { return p.backend->import(material); }
-  catch (const pkcs11::Error& e) {
-    if (e.value != CKR_USER_NOT_LOGGED_IN || (f & NCRYPT_SILENT_FLAG)) throw;
-    prompt_login(p);
-    return p.backend->import(material);
-  }
+  return create_named(p, material.label, f, [&] { return p.backend->import(material); });
 }
 // Adım 6: taşıma biçimindeki açık anahtar (BCRYPT_RSAPUBLIC_BLOB / ECDSA BCRYPT_ECCPUBLIC_BLOB).
 void read_public(const Bytes& blob, pkcs11::ImportedKey& out) {
@@ -702,14 +835,14 @@ SECURITY_STATUS WINAPI import_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE wrappi
     // açılan anahtar yeniden dışarı taşınamaz.
     if (wrapping) {
       if (!equal(type, NCRYPT_PKCS8_PRIVATE_KEY_BLOB) || (f & NCRYPT_DO_NOT_FINALIZE_FLAG)) return NTE_NOT_SUPPORTED;
-      const auto& kek = ready(p, wrapping).value;
+      const auto kek = ready(p, wrapping).value;
       if (asymmetric(kek)) return NTE_INVALID_PARAMETER;
       pkcs11::ImportedKey shape; const auto wrapped = read_transport(data, size, shape);
       shape.label = bridge::utf8(name);
       if (owner->backend->name_taken(shape.label)) return NTE_EXISTS;
-      const auto value = with_login(*owner, f, [&] { return owner->backend->unwrap(kek, wrapped, shape); });
+      const auto value = create_named(*owner, shape.label, f, [&] { return owner->backend->unwrap(kek, wrapped, shape); });
       if (value.type == CKK_EC) confirm_pair(*owner, value);
-      const auto h = handle(); keys.emplace(h, Key{owner, value, name}); *out = h; return ERROR_SUCCESS;
+      return publish(p, owner, name, KeyState{value}, out);
     }
     auto material = std::make_shared<pkcs11::ImportedKey>();
     if (equal(type, NCRYPT_PKCS8_PRIVATE_KEY_BLOB)) read_pkcs8(data, size, *material);
@@ -729,11 +862,9 @@ SECURITY_STATUS WINAPI import_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE wrappi
     pending.bits = shape.bits; pending.algorithm = algorithm(shape);
     // NCRYPT_DO_NOT_FINALIZE_FLAG: rol ve dışa aktarma politikası NCryptFinalizeKey'den
     // önce ayarlanabilir (PFX içe aktarma bu yolu kullanır). Varsayılan: imza, taşınamaz.
-    if (f & NCRYPT_DO_NOT_FINALIZE_FLAG) {
-      const auto h = handle(); keys.emplace(h, Key{owner, {}, name, pending}); *out = h; return ERROR_SUCCESS;
-    }
+    if (f & NCRYPT_DO_NOT_FINALIZE_FLAG) return publish(p, owner, name, KeyState{{}, pending}, out);
     auto value = store(*owner, *material, f);
-    const auto h = handle(); keys.emplace(h, Key{owner, value, name}); *out = h; return ERROR_SUCCESS;
+    return publish(p, owner, name, KeyState{value}, out);
   });
 }
 // Adım 3: anahtar üretme. Bu çağrı token'a dokunmaz; yalnızca bekleyen bir anahtar
@@ -757,7 +888,7 @@ SECURITY_STATUS WINAPI create_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE* out, 
     } else if (spec && spec != AT_SIGNATURE) return NTE_INVALID_PARAMETER;
     auto owner = provider(p);
     if (owner->backend->name_taken(bridge::utf8(name))) return NTE_EXISTS;
-    const auto h = handle(); keys.emplace(h, Key{owner, {}, name, pending}); *out = h; return ERROR_SUCCESS;
+    return publish(p, owner, name, KeyState{{}, pending}, out);
   });
 }
 // Bekleyen anahtarı token'da üretir (C_GenerateKeyPair). Giriş yoksa ve sessiz
@@ -765,48 +896,67 @@ SECURITY_STATUS WINAPI create_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE* out, 
 SECURITY_STATUS WINAPI finalize_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
     flags(f, NCRYPT_SILENT_FLAG | NCRYPT_NO_KEY_VALIDATION);
-    auto& k = key(p, h); if (!k.pending) return NTE_BAD_KEY_STATE;
-    // Bekleyen içe aktarma: ayarlanan rol ve politika ile token'a yazılır.
-    if (k.pending->material) {
-      auto& material = *k.pending->material;
-      material.sign = k.pending->usage == NCRYPT_ALLOW_SIGNING_FLAG; material.decrypt = !material.sign;
-      material.extractable = k.pending->export_policy == NCRYPT_ALLOW_EXPORT_FLAG;
-      if (k.provider->backend->name_taken(material.label)) return NTE_EXISTS;
-      k.value = store(*k.provider, material, f); k.pending.reset(); return ERROR_SUCCESS;
+    const auto k = key(p, h);
+    // Thread güvenliği: ayarlar anahtarın kilidi altında kopyalanır ve busy işaretlenir;
+    // token işi kilit dışında yapılır. Bu sırada SetKeyProperty ve ikinci bir FinalizeKey
+    // NTE_BAD_KEY_STATE alır. Hata olursa busy geri alınır, anahtar bekleyen olarak kalır.
+    Pending pending;
+    {
+      std::lock_guard<std::mutex> lock(k->mutex);
+      if (!k->state.pending || k->state.busy) return NTE_BAD_KEY_STATE;
+      pending = *k->state.pending; k->state.busy = true;
     }
-    pkcs11::KeySpec spec;
-    spec.type = k.pending->type; spec.bits = k.pending->bits; spec.label = bridge::utf8(k.name);
-    spec.sign = k.pending->usage == NCRYPT_ALLOW_SIGNING_FLAG; spec.decrypt = !spec.sign;
-    spec.extractable = k.pending->export_policy == NCRYPT_ALLOW_EXPORT_FLAG;
-    auto& backend = *k.provider->backend;
-    // CreatePersistedKey'den bu yana aynı adla başka bir anahtar oluşmuş olabilir.
-    if (backend.name_taken(spec.label)) return NTE_EXISTS;
+    struct Busy { Key& k; ~Busy() { std::lock_guard<std::mutex> lock(k.mutex); k.state.busy = false; } } busy{*k};
+    auto& backend = *k->provider->backend;
     pkcs11::Key value;
-    try { value = backend.generate(spec); }
-    catch (const pkcs11::Error& e) {
-      if (e.value != CKR_USER_NOT_LOGGED_IN || (f & NCRYPT_SILENT_FLAG)) throw;
-      prompt_login(*k.provider);
-      value = backend.generate(spec);
+    // Bekleyen içe aktarma: ayarlanan rol ve politika ile token'a yazılır.
+    if (pending.material) {
+      auto& material = *pending.material;
+      material.sign = pending.usage == NCRYPT_ALLOW_SIGNING_FLAG; material.decrypt = !material.sign;
+      material.extractable = pending.export_policy == NCRYPT_ALLOW_EXPORT_FLAG;
+      value = store(*k->provider, material, f);
+    } else {
+      pkcs11::KeySpec spec;
+      spec.type = pending.type; spec.bits = pending.bits; spec.label = bridge::utf8(k->name);
+      spec.sign = pending.usage == NCRYPT_ALLOW_SIGNING_FLAG; spec.decrypt = !spec.sign;
+      spec.extractable = pending.export_policy == NCRYPT_ALLOW_EXPORT_FLAG;
+      // CreatePersistedKey'den bu yana aynı adla başka bir anahtar oluşmuş olabilir: ad,
+      // üretimle birlikte create_named içinde kontrol edilir.
+      value = create_named(*k->provider, spec.label, f, [&] { return backend.generate(spec); });
     }
-    k.value = std::move(value); k.pending.reset(); return ERROR_SUCCESS;
+    std::lock_guard<std::mutex> lock(k->mutex);
+    k->state.value = std::move(value); k->state.pending.reset(); return ERROR_SUCCESS;
   });
 }
 // Anahtarı token'dan siler. Başarılı olursa tanıtıcı da serbest bırakılır
 // (NCryptDeleteKey sözleşmesi); bekleyen anahtarda token'da silinecek bir şey yoktur.
 SECURITY_STATUS WINAPI delete_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
-    flags(f); auto& k = key(p, h);
-    if (!k.pending && !asymmetric(k.value)) return NTE_NOT_SUPPORTED;  // Adım 6: KEK CNG'den silinmez
-    if (!k.pending) {
-      auto& backend = *k.provider->backend;
-      try { backend.destroy(k.value); }
+    flags(f); const auto k = key(p, h);
+    // Thread güvenliği: silme sürerken bekleyen anahtar FinalizeKey ile üretilemez (busy).
+    KeyState state;
+    {
+      std::lock_guard<std::mutex> lock(k->mutex);
+      if (k->state.busy) return NTE_BAD_KEY_STATE;
+      state = k->state; k->state.busy = true;
+    }
+    struct Busy { Key& k; ~Busy() { std::lock_guard<std::mutex> lock(k.mutex); k.state.busy = false; } } busy{*k};
+    if (!state.pending && !asymmetric(state.value)) return NTE_NOT_SUPPORTED;  // Adım 6: KEK CNG'den silinmez
+    if (!state.pending) {
+      auto& backend = *k->provider->backend;
+      try { backend.destroy(state.value); }
       catch (const pkcs11::Error& e) {
         if (e.value != CKR_USER_NOT_LOGGED_IN || (f & NCRYPT_SILENT_FLAG)) throw;
-        prompt_login(*k.provider);
-        backend.destroy(k.value);
+        prompt_login(*k->provider);
+        backend.destroy(state.value);
       }
     }
-    keys.erase(h); return ERROR_SUCCESS;
+    // Tanıtıcı yalnızca hâlâ bu anahtarı gösteriyorsa kaldırılır (bu arada serbest bırakılmış olabilir);
+    // son referans kilit bırakıldıktan sonra yok olur.
+    std::shared_ptr<Key> removed;
+    std::lock_guard<std::mutex> lock(handles_mutex);
+    if (const auto it = keys.find(h); it != keys.end() && it->second == k) { removed = std::move(it->second); keys.erase(it); }
+    return ERROR_SUCCESS;
   });
 }
 // Use the SDK's exact function pointer types for unsupported operations as well.
