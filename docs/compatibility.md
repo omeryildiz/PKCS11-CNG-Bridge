@@ -22,11 +22,17 @@ Windows x64 evidence (recorded separately from Linux):
   Windows SDK and CPDK headers, OASIS PKCS#11 v2.40 headers, SoftHSM2 2.5.0 x64 as the
   module.
 - The build and all four CTest entries pass, including ksp_abi_tests.
-- After `install.ps1`, `bridge-mechanism-tests.exe` reports 106 passed, 0 failed,
-  0 not yet implemented and 13 skipped.
+- After `install.ps1`, `bridge-mechanism-tests.exe` reports 107 passed, 0 failed,
+  0 not yet implemented and 13 skipped (run of 24 December 2026).
   - 12 of the skipped rows are OAEP rows: SoftHSM 2.5 accepts OAEP only with SHA-1.
   - The other skipped row is the ECDSA truncation row; it passes when the run uses
     `strict-ecdsa-shim.dll`.
+- With the bridge installed on `test-gate-shim.dll`, `bridge-concurrency-tests.exe` reports
+  9 passed and 0 failed (24 December 2026).
+- Process exit: before the fix described in architecture.md, every client that loaded the
+  bridge crashed in `softhsm2-x64.dll` at exit (0xC0000409) after a ~22 s wait. After the
+  fix, a test client that frees its handles and one that leaves them open both exit with
+  code 0 in about 1 s, and the event log shows no new crash.
 - This is software-token evidence on one machine. .NET, Certificate Store, certutil,
   SignTool and physical HSMs were not tested.
 
