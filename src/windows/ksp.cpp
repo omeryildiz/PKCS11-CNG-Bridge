@@ -183,7 +183,9 @@ Bytes public_blob(const pkcs11::Key& k) {
 }
 SECURITY_STATUS WINAPI open_provider(NCRYPT_PROV_HANDLE* out, LPCWSTR name, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
-    flags(f, 0); if (!out || !equal(name, bridge::provider_name)) return NTE_INVALID_PARAMETER; *out = 0;
+    // Sessiz bayrak (NCRYPT_SILENT_FLAG) ncrypt.h'ye göre burada geçerlidir; açılışta PIN
+    // sorulmadığı için ek bir işlem gerekmez.
+    flags(f); if (!out || !equal(name, bridge::provider_name)) return NTE_INVALID_PARAMETER; *out = 0;
     auto p = std::make_shared<Provider>();
     p->backend = std::make_shared<pkcs11::Backend>(bridge::utf8(setting(L"ModulePath")), bridge::utf8(setting(L"TokenLabel")));
     // Registry okuması ve modül/oturum açılışı kilit dışında; yalnızca kayıt kilit altında.
@@ -247,6 +249,12 @@ SECURITY_STATUS WINAPI get_provider(NCRYPT_PROV_HANDLE p, LPCWSTR property, PBYT
     return output(&value, sizeof value, out, cap, result);
   });
 }
+// Desteklenen anahtar uzunlukları (NCRYPT_LENGTHS_PROPERTY); AD CS uzunluk listesini buradan alır.
+// RSA'da 2048/3072/4096. EC'de ve içe aktarılan anahtarda boy sabittir.
+NCRYPT_SUPPORTED_LENGTHS supported_lengths(bool selectable, DWORD bits) {
+  if (selectable) return {2048, 4096, 1024, 2048};
+  return {bits, bits, 0, bits};
+}
 SECURITY_STATUS WINAPI get_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, LPCWSTR property, PBYTE out, DWORD cap, DWORD* result, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
     flags(f); const auto handle_ref = key(p, h); if (!property) return NTE_INVALID_PARAMETER;
@@ -260,6 +268,10 @@ SECURITY_STATUS WINAPI get_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, LPCWST
       const auto& pending = *k.pending;
       if (equal(property, NCRYPT_ALGORITHM_PROPERTY)) return text_output(pending.algorithm, out, cap, result);
       if (equal(property, NCRYPT_ALGORITHM_GROUP_PROPERTY)) return text_output(pending.type == CKK_RSA ? NCRYPT_RSA_ALGORITHM_GROUP : NCRYPT_ECDSA_ALGORITHM_GROUP, out, cap, result);
+      if (equal(property, NCRYPT_LENGTHS_PROPERTY)) {
+        const auto lengths = supported_lengths(pending.type == CKK_RSA && !pending.material, pending.bits);
+        return output(&lengths, sizeof lengths, out, cap, result);
+      }
       DWORD number;
       if (equal(property, NCRYPT_LENGTH_PROPERTY)) number = pending.bits;
       else if (equal(property, NCRYPT_KEY_USAGE_PROPERTY)) number = pending.usage;
@@ -276,6 +288,10 @@ SECURITY_STATUS WINAPI get_key(NCRYPT_PROV_HANDLE p, NCRYPT_KEY_HANDLE h, LPCWST
     }
     if (equal(property, NCRYPT_ALGORITHM_GROUP_PROPERTY)) return text_output(k.value.type == CKK_RSA ? NCRYPT_RSA_ALGORITHM_GROUP : NCRYPT_ECDSA_ALGORITHM_GROUP, out, cap, result);
     if (equal(property, NCRYPT_CERTIFICATE_PROPERTY)) { const auto der = k.provider->backend->certificate(k.value.id); return output(der.data(), der.size(), out, cap, result); }
+    if (equal(property, NCRYPT_LENGTHS_PROPERTY)) {
+      const auto lengths = supported_lengths(k.value.type == CKK_RSA, k.value.bits);
+      return output(&lengths, sizeof lengths, out, cap, result);
+    }
     DWORD value;
     if (equal(property, NCRYPT_LENGTH_PROPERTY)) value = k.value.bits;
     else if (equal(property, NCRYPT_BLOCK_LENGTH_PROPERTY)) value = static_cast<DWORD>((k.value.bits + 7) / 8);
