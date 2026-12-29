@@ -1,4 +1,5 @@
 #include "common.h"
+#include "pin_channel.h"
 // Supplied by the build environment. Never replace with local ABI declarations.
 #include <ncrypt_provider.h>
 #include <wincred.h>
@@ -525,6 +526,16 @@ SECURITY_STATUS failure_status() {
   catch (const std::bad_alloc&) { return NTE_NO_MEMORY; }
   catch (...) { return NTE_INTERNAL_ERROR; }
 }
+// Pencere gösterilebiliyorsa PIN penceresi açılır. Servislerde pencereyi kimse göremez; orada
+// yöneticinin PIN'i bridge-pin.exe ile göndermesi beklenir (bkz. pin_channel.h).
+constexpr DWORD service_pin_timeout_ms = 10 * 60 * 1000;
+void request_pin(Provider& p) {
+  if (bridge::can_show_window()) return show_pin_dialog(p);
+  const auto result = bridge::receive_pin([&](std::string_view pin) -> SECURITY_STATUS {
+    try { p.backend->login(pin); return ERROR_SUCCESS; } catch (...) { return failure_status(); }
+  }, service_pin_timeout_ms);
+  if (result != ERROR_SUCCESS) throw result;
+}
 void prompt_login(Provider& p) {
   std::unique_lock<std::mutex> lock(login_gate.mutex);
   if (login_gate.open) {
@@ -537,7 +548,7 @@ void prompt_login(Provider& p) {
   login_gate.open = true; login_gate.owner = GetCurrentThreadId();
   lock.unlock();
   SECURITY_STATUS result = ERROR_SUCCESS;
-  try { show_pin_dialog(p); }
+  try { request_pin(p); }
   catch (...) {
     result = failure_status();
     lock.lock();
