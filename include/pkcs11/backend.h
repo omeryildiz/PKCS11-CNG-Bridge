@@ -118,4 +118,9 @@ Bytes unhex(std::string_view);
 // curve order (FIPS 186-4 6.4). Some modules reject longer input instead of
 // truncating it themselves.
 Bytes ecdsa_input(const Bytes& hash, unsigned curve_bits);
+// Token takılı slotların listesi. İki C_GetSlotList çağrısı arasında token takılıp
+// çıkarılabilir: liste büyürse en fazla 5 kez baştan sorgulanır. Hiç slot yoksa
+// CKR_TOKEN_NOT_PRESENT; liste durulmazsa ya da modül tutarsız sayı bildirirse
+// CKR_GENERAL_ERROR fırlatılır. Yalnızca modülün gerçekten doldurduğu slotlar döner.
+std::vector<CK_SLOT_ID> present_slots(CK_FUNCTION_LIST_PTR functions);
 } // namespace pkcs11
