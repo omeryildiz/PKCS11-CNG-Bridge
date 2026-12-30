@@ -45,9 +45,10 @@ Windows installation and usage, step by step: [docs/usage.tr.md](docs/usage.tr.m
 | **bridge-register.exe** | Registers and unregisters the provider with CNG | `src/windows/register.cpp` |
 | **bridge-certificate.exe** | Adds a matching DER certificate to CurrentUser\My, linked to the token key | `src/windows/certificate.cpp` |
 | **bridge-cli** | List, sign, generate, delete and decrypt directly through PKCS#11, without CNG | `tools/bridge_cli.cpp` |
+| **bridge-pin.exe** | Lets an administrator enter the PIN when a service without a desktop, such as AD CS, is waiting for it | `tools/bridge_pin.cpp`, `src/windows/pin_channel.cpp` |
 | **bridge-demo.exe** | Windowed sample application that lists keys, generates keys and signs files. It calls CNG only | `examples/cng-demo/` |
 | **Scripts** | Build, install, uninstall, .NET check | `scripts/*.ps1` |
-| **Test programs** | Unit tests, ABI test, CNG end-to-end test, mechanism matrix, concurrency tests | `tests/` |
+| **Test programs** | Unit tests, ABI test, CNG end-to-end test, mechanism matrix, concurrency tests, PIN channel test, signing benchmark | `tests/` |
 
 | After installation | Value |
 | --- | --- |
@@ -82,15 +83,17 @@ Windows installation and usage, step by step: [docs/usage.tr.md](docs/usage.tr.m
 ├── src/
 │   ├── pkcs11/                  backend.cpp, module_loader.cpp, error_mapper.cpp
 │   ├── crypto/                  algorithm registry (RSA, ECDSA)
-│   └── windows/                 ksp.cpp, ksp.def, register.cpp, certificate.cpp
-├── tools/bridge_cli.cpp         bridge-cli
+│   └── windows/                 ksp.cpp, ksp.def, pin_channel.cpp, register.cpp, certificate.cpp
+├── tools/                       bridge_cli.cpp (bridge-cli), bridge_pin.cpp (bridge-pin)
 ├── examples/cng-demo/           bridge-demo.exe and its Turkish guide
 ├── scripts/                     build.ps1, test.ps1, install.ps1, uninstall.ps1, dotnet-smoke.ps1
 ├── tests/
 │   ├── unit/                    algorithm_registry_tests, backend_tests
 │   ├── integration/             Linux SoftHSM test (session_tests.cpp, softhsm.py)
 │   ├── strict_ecdsa_shim.cpp    test module that rejects over-long ECDSA digests
-│   └── windows/                 abi_tests, cng_smoke, mechanism_tests, concurrency_tests, gate_shim
+│   └── windows/                 abi_tests, cng_smoke, mechanism_tests, concurrency_tests, gate_shim,
+│                                pin_channel_tests, sign_benchmark
+├── research/paper/              draft paper (LaTeX, Turkish)
 └── docs/                        architecture, configuration, compatibility, threat model, Windows tests, Turkish guide
 ```
 
@@ -158,6 +161,10 @@ NCryptImportKey                                (PKCS#8, BCRYPT RSA/ECC private b
 
 - The first real signature can open the PIN dialog. A service that runs silently must
   log in first with `NCRYPT_PIN_PROPERTY`. With `NCRYPT_SILENT_FLAG` no dialog is shown.
+- When a service without a desktop, such as AD CS, asks for a signature without the
+  silent flag, the bridge opens no dialog and waits up to 10 minutes for the PIN. Enter
+  it with `.\build\bridge-pin.exe` in an elevated PowerShell. The PIN is not stored, so
+  it is needed again each time the service starts.
 - C# example and the certificate / SignTool flow: [docs/usage.tr.md](docs/usage.tr.md) §6–7.
 
 **Sample application**
@@ -188,7 +195,7 @@ SHA-256 and `ECDSA 0` for ECDSA. ECDSA output is fixed-width `r || s`, not DER.
 
 | Check | How | Expected |
 | --- | --- | --- |
-| Build and CTest (Windows) | `cmake --preset default`, `cmake --build --preset default`, `ctest --preset default` | `100% tests passed, 0 tests failed out of 4` |
+| Build and CTest (Windows) | `cmake --preset default`, `cmake --build --preset default`, `ctest --preset default` | `100% tests passed, 0 tests failed out of 5` |
 | Build and CTest (Linux) | The same commands with `-DPKCS11_CNG_SOFTHSM_TESTS=ON` | 3/3; the SoftHSM test verifies 15 signatures with OpenSSL |
 | Installation | `install.ps1` | `Installed PKCS11 CNG Bridge (x64). PINs are requested at runtime and are not saved.` |
 | Token keys | `bridge-cli list ...` | One line per key: ID, type, size, label |
@@ -197,9 +204,11 @@ SHA-256 and `ECDSA 0` for ECDSA. ECDSA output is fixed-width `r || s`, not DER.
 | Concurrency | Install the bridge with `test-gate-shim.dll`, run `bridge-concurrency-tests.exe` | `Özet: 9 GECTI, 0 KALDI` ([steps](docs/windows-testing.md#concurrency-thread-safety)) |
 | Sample application | Generate and sign in `bridge-demo.exe` | `BCryptVerifySignature → başarılı` in the log, a `.sig` file next to the input |
 | Clean exit | `Get-Process bridge-demo` after closing the program | No output; no `softhsm2-x64.dll` crash in the event log |
+| Signing time | `bridge-sign-benchmark.exe` (asks for the PIN once) | Median and 95th percentile times of direct PKCS#11, the backend and the bridge for six key types |
 
-The mechanism and concurrency tests need an installed bridge and a prepared token, so
-they are not in CTest and are run by hand: [docs/windows-testing.md](docs/windows-testing.md).
+The mechanism and concurrency tests and the signing benchmark need an installed bridge
+and a token, so they are not in CTest and are run by hand:
+[docs/windows-testing.md](docs/windows-testing.md).
 
 ## 7. Outputs
 
@@ -211,12 +220,14 @@ The build writes to `build/`:
 | `bridge-register.exe` | Registration tool (`register`, `unregister`, `--check`) |
 | `bridge-certificate.exe` | Certificate association: `bridge-certificate HEX_ID certificate.der` |
 | `bridge-cli.exe` | PKCS#11 command-line tool |
+| `bridge-pin.exe` | Administrator tool that sends the PIN to a waiting service |
 | `bridge-demo.exe` | Windowed sample application |
 | `bridge-cng-test.exe` | CNG end-to-end test |
 | `bridge-mechanism-tests.exe` | Mechanism matrix; writes a Markdown report |
 | `bridge-concurrency-tests.exe` | Thread-safety tests |
+| `bridge-sign-benchmark.exe` | Signing benchmark |
 | `test-gate-shim.dll`, `strict-ecdsa-shim.dll` | PKCS#11 forwarding modules for tests only. Never configure them for real use |
-| `pkcs11_bridge_tests.exe`, `backend_tests.exe`, `ksp_abi_tests.exe` | Tests run by CTest |
+| `pkcs11_bridge_tests.exe`, `backend_tests.exe`, `ksp_abi_tests.exe`, `pin_channel_tests.exe` | Tests run by CTest |
 
 Created at run time:
 
@@ -234,17 +245,19 @@ the `bridge-test` token. Linux results are listed separately.
 
 | | Result |
 | --- | --- |
-| Linux, CTest + SoftHSM test | 3/3. 15 signatures with RSA-2048 and P-256/384/521 verified with OpenSSL; wrong PIN, missing token or key and tampered signatures were checked |
-| Windows, CTest | 4/4 (including `ksp_abi_tests`) |
-| Windows, mechanism matrix (24 December) | **107 passed, 0 failed, 0 not yet implemented, 13 skipped**. At the start it was 62 / 0 / 35 / 1 |
-| Windows, concurrency (24 December) | **9 passed, 0 failed**: other work does not wait while a PIN dialog is open, threads that need the PIN at the same time see one dialog, and 40 parallel signatures verify |
+| Linux, CTest + SoftHSM test (30 December, CI) | 3/3. 15 signatures with RSA-2048 and P-256/384/521 verified with OpenSSL; wrong PIN, missing token or key and tampered signatures were checked |
+| Windows, CTest (30 December) | 5/5 (including `ksp_abi_tests` and `pin_channel_tests`) |
+| Windows, mechanism matrix (30 December) | **107 passed, 0 failed, 0 not yet implemented, 13 skipped**. At the start it was 62 / 0 / 35 / 1 |
+| Windows, concurrency (30 December) | **9 passed, 0 failed**: other work does not wait while a PIN dialog is open, threads that need the PIN at the same time see one dialog, and 40 parallel signatures verify |
 | Windows, sample application (23 December) | Listing, RSA and ECDSA generation, refusal of a taken name (`0x8009000F`), signing with BCrypt verification and PIN cancellation passed |
 | Windows, process exit (24 December) | Before the fix: a crash and a ~22 s wait on every exit. After: exit code 0 in 0.1–1 s |
-| CI | Linux and Windows jobs green after the SHA-256 checkout fix |
+| Windows Server 2022, AD CS | A standalone root CA generated its key in the token through the bridge (first RSA-2048, then ECDSA P-256), issued certificates and signed CRLs. SHA-384, SHA-512 and RSA-PSS, a wrong PIN, no PIN, a missing token and a server restart were also tried. Details: [#10](https://github.com/omeryildiz/PKCS11-CNG-Bridge/issues/10) |
+| Windows, signing time (30 December) | On a token holding 44 other objects, the bridge added 3.1–3.2 ms to the median time of direct PKCS#11 for all six key types. On a token with no other objects the difference was 0.60–0.66 ms |
+| CI (30 December) | Linux 3/3, Windows 5/5 |
 
-Not tested: .NET, the Windows certificate store, certutil, SignTool, a physical HSM, and
-the thread-safety and exit fixes on Linux. No compatibility claim is made for them
-([docs/compatibility.md](docs/compatibility.md)).
+Not tested: .NET, the Windows certificate store, certutil, SignTool, a domain-joined
+(Enterprise) CA, a locked PIN and a physical HSM. No compatibility claim is made for
+them ([docs/compatibility.md](docs/compatibility.md)).
 
 | # | Finding | Status |
 | --- | --- | --- |
@@ -254,6 +267,8 @@ the thread-safety and exit fixes on Linux. No compatibility claim is made for th
 | B4 | CNG has no display-name property for keys. The list shows the hex `CKA_ID`; the name given at generation is stored as `CKA_LABEL` and opens the key | Showing the label in the list awaits a decision. The demo shows the names given in the current session in a separate column |
 | B5 | `actions/checkout` initialized the SHA-256 repository as SHA-1, so CI could not find the commit | Fixed: CI fetches the code with `git init --object-format=sha256` |
 | B6 | A thread that opened the PIN dialog and asked for the PIN again would have waited for itself | That thread now gets `NTE_UI_REQUIRED` at once. Covered by the concurrency test |
+| B7 | The AD CS setup ends with warning 267. AD CS wants to write a Windows access permission on the key and the bridge does not support that | Setup completes and the CA can sign |
+| B8 | Without a PIN, AD CS stops after about 20 minutes. The bridge returns `NTE_UI_REQUIRED`, but the event log shows `NTE_NOT_SUPPORTED` | Cause not found |
 
 Out of scope (these return an explicit error): plaintext private-key export, PKCS#1 v1.5
 and raw RSA decryption, labeled OAEP, key agreement, `CKA_ALWAYS_AUTHENTICATE`, PIN pads,
@@ -298,7 +313,8 @@ needed.
 | `NTE_EXISTS` (`0x8009000F`) | A key with this name already exists | Use another name |
 | Signing refused with `NTE_PERM` | The key has the decryption role | Use a key with the signing role |
 | `NTE_SILENT_CONTEXT` | Silent call without a prior login | Log in first with `NCRYPT_PIN_PROPERTY` |
-| `NTE_UI_REQUIRED` | The same thread asked for the PIN while the PIN dialog was open | Run the work on another thread (`bridge-demo` does this) |
+| `NTE_UI_REQUIRED` | The same thread asked for the PIN while the PIN dialog was open, or a service got no PIN within 10 minutes | Run the work on another thread (`bridge-demo` does this). For a service, enter the PIN with `bridge-pin.exe` |
+| AD CS does not respond while starting or signing | The service is waiting for the PIN | Enter it with `bridge-pin.exe` in an elevated PowerShell |
 | `SCARD_W_WRONG_CHV` / `SCARD_W_CHV_BLOCKED` | Wrong or locked PIN | Do not retry automatically; unlock a locked PIN with the token's SO PIN |
 | OAEP rows skipped in the matrix | SoftHSM does not support SHA-2 OAEP (B1) | Not a failure; test on a token that supports it |
 | `couldn't find remote ref` in CI | `actions/checkout` does not handle SHA-256 repositories (B5) | Use the "Checkout (SHA-256 repository)" step in `.github/workflows/build.yml` |
@@ -317,4 +333,5 @@ needed.
 | [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Completed steps and evidence still required |
 | [THREAD_SAFETY_HANDOFF.md](THREAD_SAFETY_HANDOFF.md) | Scope of the thread-safety work |
 | [CHANGELOG.md](CHANGELOG.md) | Change list |
+| [research/paper/main.tex](research/paper/main.tex) | Draft paper (Turkish, LaTeX) |
 | [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md) | Security and contribution rules |

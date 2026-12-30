@@ -45,9 +45,10 @@ Windows'ta kurulum ve kullanım adımları: [docs/usage.tr.md](docs/usage.tr.md)
 | **bridge-register.exe** | Sağlayıcıyı CNG'ye kaydeder ve kaydı siler | `src/windows/register.cpp` |
 | **bridge-certificate.exe** | Eşleşen bir DER sertifikayı CurrentUser\My deposuna, token'daki anahtara bağlı olarak ekler | `src/windows/certificate.cpp` |
 | **bridge-cli** | CNG olmadan doğrudan PKCS#11 ile listeleme, imza, üretme, silme, şifre çözme | `tools/bridge_cli.cpp` |
+| **bridge-pin.exe** | AD CS gibi masaüstü olmayan bir servis PIN beklerken yöneticinin PIN'i girdiği araç | `tools/bridge_pin.cpp`, `src/windows/pin_channel.cpp` |
 | **bridge-demo.exe** | Pencereli örnek uygulama: anahtar listeler, üretir, dosya imzalar. Sadece CNG çağırır | `examples/cng-demo/` |
 | **Kurulum betikleri** | Derleme, kurulum, kaldırma, .NET denemesi | `scripts/*.ps1` |
-| **Test programları** | Birim testleri, ABI testi, CNG uçtan uca testi, mekanizma matrisi, eşzamanlılık testleri | `tests/` |
+| **Test programları** | Birim testleri, ABI testi, CNG uçtan uca testi, mekanizma matrisi, eşzamanlılık testleri, PIN kanalı testi, imza süresi ölçümü | `tests/` |
 
 | Kurulumdan sonra | Değer |
 | --- | --- |
@@ -82,15 +83,17 @@ Windows'ta kurulum ve kullanım adımları: [docs/usage.tr.md](docs/usage.tr.md)
 ├── src/
 │   ├── pkcs11/                  backend.cpp, module_loader.cpp, error_mapper.cpp
 │   ├── crypto/                  algoritma kayıt listesi (RSA, ECDSA)
-│   └── windows/                 ksp.cpp, ksp.def, register.cpp, certificate.cpp
-├── tools/bridge_cli.cpp         bridge-cli
+│   └── windows/                 ksp.cpp, ksp.def, pin_channel.cpp, register.cpp, certificate.cpp
+├── tools/                       bridge_cli.cpp (bridge-cli), bridge_pin.cpp (bridge-pin)
 ├── examples/cng-demo/           bridge-demo.exe ve Türkçe kılavuzu
 ├── scripts/                     build.ps1, test.ps1, install.ps1, uninstall.ps1, dotnet-smoke.ps1
 ├── tests/
 │   ├── unit/                    algorithm_registry_tests, backend_tests
 │   ├── integration/             Linux SoftHSM testi (session_tests.cpp, softhsm.py)
 │   ├── strict_ecdsa_shim.cpp    uzun ECDSA özetini reddeden test modülü
-│   └── windows/                 abi_tests, cng_smoke, mechanism_tests, concurrency_tests, gate_shim
+│   └── windows/                 abi_tests, cng_smoke, mechanism_tests, concurrency_tests, gate_shim,
+│                                pin_channel_tests, sign_benchmark
+├── research/paper/              bildiri taslağı (LaTeX)
 └── docs/                        mimari, yapılandırma, uyumluluk, tehdit modeli, Windows testleri, Türkçe kılavuz
 ```
 
@@ -160,6 +163,10 @@ NCryptImportKey                                (PKCS#8, BCRYPT RSA/ECC özel blo
 - İlk gerçek imzada PIN penceresi açılabilir. Sessiz çalışan bir servis önce
   `NCRYPT_PIN_PROPERTY` ile giriş yapmalıdır. `NCRYPT_SILENT_FLAG` verilmişse pencere
   hiç açılmaz.
+- AD CS gibi masaüstü olmayan bir servis sessiz bayrak kullanmadan imza isterse köprü
+  pencere açmaz ve PIN'i en çok 10 dakika bekler. PIN'i yönetici PowerShell'de
+  `.\build\bridge-pin.exe` ile girin. PIN saklanmadığı için servis her yeniden
+  başladığında tekrar gerekir.
 - C# örneği ve sertifika / SignTool akışı: [docs/usage.tr.md](docs/usage.tr.md) §6–7.
 
 **Örnek uygulama**
@@ -190,7 +197,7 @@ PIN, terminalde ekrana yazılmadan istenir. RSA-PSS için `PSS 32` (SHA-256), EC
 
 | Kontrol | Nasıl? | Beklenen |
 | --- | --- | --- |
-| Derleme ve CTest (Windows) | `cmake --preset default`, `cmake --build --preset default`, `ctest --preset default` | `100% tests passed, 0 tests failed out of 4` |
+| Derleme ve CTest (Windows) | `cmake --preset default`, `cmake --build --preset default`, `ctest --preset default` | `100% tests passed, 0 tests failed out of 5` |
 | Derleme ve CTest (Linux) | Aynı komutlar, `-DPKCS11_CNG_SOFTHSM_TESTS=ON` ile | 3/3; SoftHSM testi 15 imzayı OpenSSL ile doğrular |
 | Kurulum | `install.ps1` | `Installed PKCS11 CNG Bridge (x64). PINs are requested at runtime and are not saved.` |
 | Token'daki anahtarlar | `bridge-cli list ...` | Her satırda ID, tür, uzunluk, etiket |
@@ -199,8 +206,9 @@ PIN, terminalde ekrana yazılmadan istenir. RSA-PSS için `PSS 32` (SHA-256), EC
 | Eşzamanlılık | Köprü `test-gate-shim.dll` ile kurulur, `bridge-concurrency-tests.exe` | `Özet: 9 GECTI, 0 KALDI` ([adımlar](docs/windows-testing.md#concurrency-thread-safety)) |
 | Örnek uygulama | `bridge-demo.exe` ile üret, imzala | Kayıtta `BCryptVerifySignature → başarılı`, dosyanın yanında `.sig` |
 | Temiz kapanış | Program kapandıktan sonra `Get-Process bridge-demo` | Çıktı yok; olay günlüğünde `softhsm2-x64.dll` çökmesi yok |
+| İmza süresi | `bridge-sign-benchmark.exe` (PIN'i bir kez sorar) | Altı anahtar türünde doğrudan PKCS#11, arka uç ve köprü için ortanca ve %95 süreleri |
 
-Mekanizma ve eşzamanlılık testleri kurulu bir köprü ve hazırlanmış bir token
+Mekanizma ve eşzamanlılık testleri ile imza süresi ölçümü kurulu bir köprü ve token
 gerektirdiği için CTest'te değildir, elle çalıştırılır:
 [docs/windows-testing.md](docs/windows-testing.md).
 
@@ -214,12 +222,14 @@ Derleme `build/` altına yazar:
 | `bridge-register.exe` | Kayıt aracı (`register`, `unregister`, `--check`) |
 | `bridge-certificate.exe` | Sertifika bağlama: `bridge-certificate HEX_ID sertifika.der` |
 | `bridge-cli.exe` | PKCS#11 komut satırı aracı |
+| `bridge-pin.exe` | PIN bekleyen servise PIN gönderen yönetici aracı |
 | `bridge-demo.exe` | Pencereli örnek uygulama |
 | `bridge-cng-test.exe` | CNG uçtan uca testi |
 | `bridge-mechanism-tests.exe` | Mekanizma matrisi, Markdown raporu yazar |
 | `bridge-concurrency-tests.exe` | Thread güvenliği testleri |
+| `bridge-sign-benchmark.exe` | İmza süresi ölçümü |
 | `test-gate-shim.dll`, `strict-ecdsa-shim.dll` | Yalnızca testler için PKCS#11 ara modülleri. Gerçek kurulumda kullanılmaz |
-| `pkcs11_bridge_tests.exe`, `backend_tests.exe`, `ksp_abi_tests.exe` | CTest'in çalıştırdığı testler |
+| `pkcs11_bridge_tests.exe`, `backend_tests.exe`, `ksp_abi_tests.exe`, `pin_channel_tests.exe` | CTest'in çalıştırdığı testler |
 
 Çalışırken oluşanlar:
 
@@ -237,17 +247,19 @@ token'ı ile alındı. Linux sonuçları ayrıca verilmiştir.
 
 | | Sonuç |
 | --- | --- |
-| Linux, CTest + SoftHSM testi | 3/3. RSA-2048, P-256/384/521 ile 15 imza OpenSSL ile doğrulandı; yanlış PIN, eksik token / anahtar, bozuk imza durumları denendi |
-| Windows, CTest | 4/4 (`ksp_abi_tests` dahil) |
-| Windows, mekanizma matrisi (24 Aralık) | **107 GECTI, 0 KALDI, 0 HENUZ YOK, 13 ATLANDI**. Başlangıçta 62 / 0 / 35 / 1 idi |
-| Windows, eşzamanlılık (24 Aralık) | **9 GECTI, 0 KALDI**: PIN penceresi açıkken başka işler beklemiyor, aynı anda PIN isteyen thread'ler tek pencere görüyor, 40 paralel imza doğrulanıyor |
+| Linux, CTest + SoftHSM testi (30 Aralık, CI) | 3/3. RSA-2048, P-256/384/521 ile 15 imza OpenSSL ile doğrulandı; yanlış PIN, eksik token / anahtar, bozuk imza durumları denendi |
+| Windows, CTest (30 Aralık) | 5/5 (`ksp_abi_tests` ve `pin_channel_tests` dahil) |
+| Windows, mekanizma matrisi (30 Aralık) | **107 GECTI, 0 KALDI, 0 HENUZ YOK, 13 ATLANDI**. Başlangıçta 62 / 0 / 35 / 1 idi |
+| Windows, eşzamanlılık (30 Aralık) | **9 GECTI, 0 KALDI**: PIN penceresi açıkken başka işler beklemiyor, aynı anda PIN isteyen thread'ler tek pencere görüyor, 40 paralel imza doğrulanıyor |
 | Windows, örnek uygulama (23 Aralık) | Listeleme, RSA ve ECDSA üretme, aynı adın reddi (`0x8009000F`), imza ve BCrypt doğrulaması, PIN iptali geçti |
 | Windows, kapanış (24 Aralık) | Düzeltmeden önce her çıkışta çökme ve ~22 sn bekleme; sonra 0 koduyla 0,1–1 sn |
-| CI | SHA-256 checkout düzeltmesinden sonra Linux ve Windows işleri yeşil |
+| Windows Server 2022, AD CS | Bağımsız kök CA, anahtarını köprü üzerinden token'da üretti (önce RSA-2048, sonra ECDSA P-256), sertifika verdi ve CRL imzaladı. SHA-384, SHA-512 ve RSA-PSS, yanlış PIN, PIN'in girilmemesi, token'ın yokluğu ve sunucunun yeniden başlatılması da denendi. Ayrıntılar: [#10](https://github.com/omeryildiz/PKCS11-CNG-Bridge/issues/10) |
+| Windows, imza süresi (30 Aralık) | Ölçüm anahtarları dışında 44 nesne bulunan token'da köprü, ortanca süreyi doğrudan PKCS#11'e göre altı anahtar türünde 3,1–3,2 ms uzattı. Başka nesne içermeyen token'da fark 0,60–0,66 ms |
+| CI (30 Aralık) | Linux 3/3, Windows 5/5 |
 
-Testi yapılmamış olanlar: .NET, Windows sertifika deposu, certutil, SignTool, gerçek
-bir donanım HSM'i ve thread güvenliği ile kapanış düzeltmesinin Linux'ta çalıştırılması. Bunlar için uyumluluk iddiası
-yoktur ([docs/compatibility.md](docs/compatibility.md)).
+Testi yapılmamış olanlar: .NET, Windows sertifika deposu, certutil, SignTool, etki
+alanına bağlı (Enterprise) CA, kilitli PIN ve gerçek bir donanım HSM'i. Bunlar için
+uyumluluk iddiası yoktur ([docs/compatibility.md](docs/compatibility.md)).
 
 | # | Bulgu | Durum |
 | --- | --- | --- |
@@ -257,6 +269,8 @@ yoktur ([docs/compatibility.md](docs/compatibility.md)).
 | B4 | CNG'de anahtar için "görünen ad" özelliği yok. Liste hex `CKA_ID` gösteriyor; üretirken verilen ad `CKA_LABEL` olarak kaydediliyor ve anahtar bu adla açılabiliyor | Listede etiketin gösterilmesi karar bekliyor. Demo, o oturumda verilen adları ayrı bir sütunda gösteriyor |
 | B5 | `actions/checkout` SHA-256 kullanan repoyu SHA-1 olarak hazırlıyor, CI commit'i bulamıyordu | Düzeltildi: CI kodu `git init --object-format=sha256` ile indiriyor |
 | B6 | PIN penceresini açan thread, pencere açıkken tekrar PIN isterse kendini bekleyerek kilitlenirdi | O thread hemen `NTE_UI_REQUIRED` alıyor. Eşzamanlılık testinde var |
+| B7 | AD CS kurulumu 267 numaralı uyarıyla bitiyor. AD CS anahtara Windows erişim izni yazmak istiyor, köprü bunu desteklemiyor | Kurulum tamamlanıyor ve CA imza atabiliyor |
+| B8 | AD CS'ye PIN verilmezse servis yaklaşık 20 dakika sonra duruyor. Köprü `NTE_UI_REQUIRED` döndürdüğü halde olay günlüğünde `NTE_NOT_SUPPORTED` yazıyor | Nedeni bulunamadı |
 
 Kapsam dışı olanlar (açıkça hata döner): özel anahtarı düz metin dışa aktarma, PKCS#1 v1.5
 ve dolgusuz RSA şifre çözme, etiketli OAEP, anahtar anlaşması, `CKA_ALWAYS_AUTHENTICATE`,
@@ -301,7 +315,8 @@ ayrıca kaldırın.
 | `NTE_EXISTS` (`0x8009000F`) | Bu adla bir anahtar zaten var | Başka bir ad verin |
 | `NTE_PERM` ile imza reddi | Anahtarın rolü şifre çözme | İmza rolündeki bir anahtar kullanın |
 | `NTE_SILENT_CONTEXT` | Sessiz çağrı, ama henüz giriş yapılmamış | Önce `NCRYPT_PIN_PROPERTY` ile giriş yapın |
-| `NTE_UI_REQUIRED` | PIN penceresi açıkken aynı thread tekrar PIN istedi | İşi ayrı bir thread'de çalıştırın (`bridge-demo` öyle yapıyor) |
+| `NTE_UI_REQUIRED` | PIN penceresi açıkken aynı thread tekrar PIN istedi ya da servise 10 dakika içinde PIN verilmedi | İşi ayrı bir thread'de çalıştırın (`bridge-demo` öyle yapıyor). Serviste PIN'i `bridge-pin.exe` ile girin |
+| AD CS başlarken ya da imza atarken cevap vermiyor | Servis PIN bekliyor | Yönetici PowerShell'de `bridge-pin.exe` ile PIN'i girin |
 | `SCARD_W_WRONG_CHV` / `SCARD_W_CHV_BLOCKED` | Yanlış ya da kilitli PIN | Otomatik yeniden denemeyin; kilitliyse token'ın SO PIN'iyle açın |
 | Matriste OAEP satırları ATLANDI | SoftHSM SHA-2 OAEP desteklemiyor (B1) | Hata değil; destekleyen bir token'da deneyin |
 | CI'da `couldn't find remote ref` | `actions/checkout` SHA-256 repoyu desteklemiyor (B5) | `.github/workflows/build.yml`'deki "Checkout (SHA-256 repository)" adımını kullanın |
@@ -320,4 +335,5 @@ ayrıca kaldırın.
 | [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Yapılan adımlar ve hâlâ gereken kanıtlar |
 | [THREAD_SAFETY_HANDOFF.md](THREAD_SAFETY_HANDOFF.md) | Thread güvenliği işinin kapsamı |
 | [CHANGELOG.md](CHANGELOG.md) | Değişiklik listesi |
+| [research/paper/main.tex](research/paper/main.tex) | Bildiri taslağı (Türkçe, LaTeX) |
 | [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md) | Güvenlik ve katkı kuralları |
