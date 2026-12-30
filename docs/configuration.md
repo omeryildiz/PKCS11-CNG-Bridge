@@ -37,6 +37,14 @@ a Windows credentials dialog (password field = PIN); silent signing never opens
 UI. Token login state is shared across sessions in the process per PKCS#11.
 Closing a bridge session does not explicitly C_Logout other callers.
 
+Services such as AD CS run on a desktop that nobody can see. When a nonsilent call
+needs the PIN there, the bridge waits up to 10 minutes on a local named pipe instead
+of opening the dialog. An administrator runs `bridge-pin.exe` from an elevated
+console, checks the process, file and account it shows, and types the PIN. A wrong PIN
+leaves the bridge waiting for another try. If no PIN arrives, the call fails with
+NTE_UI_REQUIRED. The PIN is not stored, so it must be entered again each time the
+service starts.
+
 On Linux the CLI accepts module path and token label as arguments; it does not
 read the Windows registry. SoftHSM configuration belongs to SoftHSM itself.
 Tests set SOFTHSM2_CONF only in their child processes to an isolated temporary

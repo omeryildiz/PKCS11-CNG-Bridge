@@ -21,6 +21,13 @@ while it is open wait for its result and get the same outcome, so one wrong PIN
 costs one attempt. A thread that asks again while its own dialog is open gets
 NTE_UI_REQUIRED instead of waiting on itself.
 
+In a process without a visible desktop the PIN arrives over a local named pipe that
+only SYSTEM and administrators may open. Remote clients are rejected, and the bridge
+refuses a pipe name that another process has already created. `bridge-pin` checks that
+the pipe belongs to the process it displays before it sends the PIN. The PIN buffers
+on both sides are wiped after use. An administrator of the machine is trusted: this
+channel does not protect the PIN from one.
+
 Calls to one module are serialized. KSP handle tables are locked only for short
 lookups and updates, and each operation keeps its provider and key alive until it
 returns. Buffers, attributes, handle ownership and signature parameters are

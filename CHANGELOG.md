@@ -45,3 +45,7 @@
   signs files through CNG only.
 - CI checks out the SHA-256 repository with git, because `actions/checkout` cannot fetch it.
 - Rewrote README.md and README.tr.md around the current state of the project.
+- `NCryptOpenStorageProvider` accepts `NCRYPT_SILENT_FLAG`, and keys report
+  `NCRYPT_LENGTHS_PROPERTY`. AD CS needs both to list the provider and its key lengths.
+- Services without a visible desktop can get the PIN from an administrator: the bridge
+  waits on a local named pipe and the new `bridge-pin` tool sends the PIN.
