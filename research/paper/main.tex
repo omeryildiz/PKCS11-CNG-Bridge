@@ -58,9 +58,9 @@ Köprünün başlangıç sürümü yalnızca anahtar listeleme, imza atma ve aç
 \item köprünün SoftHSM2 \cite{softhsm} üzerinde 120 satırlık bir mekanizma kabul testi, 9 senaryolu bir eşzamanlılık testi ve bir AD CS kabul testiyle sınanması.
 \end{itemize}
 
-Doğrulama SoftHSM2 ile sınırlı olduğundan, bazı sonuçlar (örneğin SHA-2 özetli RSA-OAEP) test ortamının kısıtlarına bağlıdır; bu kısıtlar VII. Bölüm'de ayrıca ele alınmaktadır.
+Doğrulama SoftHSM2 ile sınırlı olduğundan, bazı sonuçlar (örneğin SHA-2 özetli RSA-OAEP) test ortamının kısıtlarına bağlıdır; bu kısıtlar VIII. Bölüm'de ayrıca ele alınmaktadır.
 
-Bildirinin geri kalanı şöyle düzenlenmiştir: II. Bölüm ilgili çalışmaları, III. Bölüm köprünün mimarisini, IV. Bölüm eklenen işlevleri, V. Bölüm test yöntemini, VI. Bölüm sonuçları, VII. Bölüm sınırlamaları ve VIII. Bölüm sonucu sunmaktadır.
+Bildirinin geri kalanı şöyle düzenlenmiştir: II. Bölüm ilgili çalışmaları, III. Bölüm köprünün mimarisini, IV. Bölüm eklenen işlevleri, V. Bölüm güvenlik varsayımlarını, VI. Bölüm test yöntemini, VII. Bölüm sonuçları, VIII. Bölüm sınırlamaları ve IX. Bölüm sonucu sunmaktadır.
 
 \section{Benzer Çalışmalar}
 
@@ -140,7 +140,7 @@ Anahtarlar öncelikle CKA\_ID ile adreslenir; istenen isim hiçbir anahtarın on
 
 Windows tarafındaki uyarlayıcı, resmi Windows SDK başlıkları olan ncrypt.h ve ncrypt\_provider.h'yi kullanır; elle yazılmış bir KSP ABI yapısı içermez. Fonksiyon tablosunu bu başlıklardaki resmi tanımlarla doldurur, her geri çağırma sınırında C++ istisnalarını yakalar ve tanıtıcıları kendi sahip olduğu haritalar üzerinden denetler.
 
-Özel anahtar hiçbir zaman yazılım tarafında okunmaz, dışa aktarılmaz ya da kullanılmaz. Windows tarafındaki açık anahtar doğrulaması yalnızca dışa aktarılmış açık anahtarla, BCrypt üzerinden yapılır.
+Token'daki özel anahtar yazılım tarafında okunmaz ya da kullanılmaz; köprü üzerinden token dışına yalnızca bir KEK ile sarılmış olarak çıkabilir. Windows tarafındaki açık anahtar doğrulaması yalnızca dışa aktarılmış açık anahtarla, BCrypt üzerinden yapılır.
 
 \section{Gel\ki{}şt\ki{}rmeler}
 
@@ -158,7 +158,17 @@ Bu değişikliklere ek olarak, CNG üzerinden anahtar listeleyen, üreten ve dos
 
 AD CS ile yapılan denemeler köprüde dört eksik ortaya çıkarmıştır. Sağlayıcı açılırken verilen NCRYPT\_SILENT\_FLAG bayrağı reddedildiği için AD CS köprüyü sağlayıcı listesinde göstermiyordu; bayrak artık kabul edilir. AD CS'nin anahtar uzunluklarını okuduğu NCRYPT\_LENGTHS\_PROPERTY özelliği eklenmiştir. Algoritma listesi yalnızca token'da anahtarı bulunan türleri içerdiğinden, ECDSA anahtarı olmayan bir token'da AD CS kurulumu ECDSA'yı seçenek olarak sunmuyordu; liste artık token'ın üretebildiği imza anahtarı türlerini de içerir.
 
-Dördüncü eksik PIN girişidir. AD CS, görünür bir masaüstü olmayan bir servis olarak çalışır; köprünün açtığı PIN penceresini kimse göremediğinden CA isteklere cevap vermiyordu. Köprü böyle bir süreçte artık pencere açmaz, yerel bir adlandırılmış kanal (named pipe) üzerinden PIN'i en çok 10 dakika bekler. Yönetici PIN'i bridge-pin adlı araçla girer. Kanala yalnızca SYSTEM hesabı ve yöneticiler erişebilir, ağdan gelen bağlantılar reddedilir ve PIN saklanmaz. Bu nedenle servis her yeniden başladığında PIN'in tekrar girilmesi gerekir. Kanal, PIN'i makinenin yöneticisine karşı korumaz.
+Dördüncü eksik PIN girişidir. AD CS, görünür bir masaüstü olmayan bir servis olarak çalışır; köprünün açtığı PIN penceresini kimse göremediğinden CA isteklere cevap vermiyordu. Köprü böyle bir süreçte artık pencere açmaz, yerel bir adlandırılmış kanal (named pipe) üzerinden PIN'i en çok 10 dakika bekler. Yönetici PIN'i bridge-pin adlı araçla girer. Kanala yalnızca SYSTEM hesabı ve yöneticiler erişebilir, ağdan gelen bağlantılar reddedilir ve PIN saklanmaz. Bu nedenle servis her yeniden başladığında PIN'in tekrar girilmesi gerekir.
+
+\section{Güvenl\ki{}k}
+
+Köprü iki tarafa güvenir: makinenin yöneticisine ve üreticinin PKCS\#11 modülüne. Modül, çağıran sürecin içine yüklenen yerel koddur; köprü onu yalıtmaz. Kötü niyetli bir modül sürecin belleğini ve PIN'i okuyabilir. Hangi modülün yükleneceği, yöneticinin denetimindeki kayıt defteri ayarlarından okunur; modül dosyasının değiştirilmeye karşı korunması da yöneticinin sorumluluğundadır.
+
+PIN diske ya da kayıt defterine yazılmaz, köprünün kullandığı geçici arabellekler işlemden sonra silinir. Aynı anda PIN isteyen iş parçacıkları tek bir pencereyi paylaştığından, yanlış girilen bir PIN token'da tek bir deneme harcar; köprü yanlış PIN'i kendiliğinden yeniden denemez. PIN kanalında köprü, aynı adla önceden açılmış bir kanal bulursa onu kullanmaz ve hata döndürür. bridge-pin de PIN'i göndermeden önce kanalın, ekranda gösterdiği sürece ait olduğunu denetler. Bu önlemler PIN'i yönetici yetkisi olmayan süreçlere karşı korur, yöneticiye karşı korumaz.
+
+PKCS\#11 oturumu süreç genelinde açılır. Bir uygulama PIN'i girdikten sonra, aynı süreçte çalışan başka bir kod da token'daki anahtarları kullanabilir. Köprü imzalanan verinin içeriğini denetlemez; neyin imzalandığından uygulama sorumludur.
+
+İçe aktarma bir istisnadır: PKCS\#8 ya da BCRYPT biçimiyle gelen özel anahtar, token'a yazılana kadar sürecin belleğinde açık olarak bulunur. Token içinde üretilen anahtarlarda böyle bir aşama yoktur. Köprü için bağımsız bir güvenlik incelemesi yapılmamıştır.
 
 \section{Test Yöntem\ki{}}
 
