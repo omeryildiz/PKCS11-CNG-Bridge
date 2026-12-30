@@ -110,7 +110,7 @@ Bortolozzo vd. inceledikleri 17 ticari token'ın 9'unu saldırılara açık, 8'i
 
 \section{M\ki{}mar\ki{}}
 
-Bir çağrının uygulamadan token'a kadar geçtiği katmanlar Şekil~\ref{fig:mimari}'de gösterilmiştir. Uygulamalar köprüye NCrypt üzerinden ulaşır. Komut satırı aracı bridge-cli ise aynı PKCS\#11 arka ucunu CNG olmadan kullandığı için Linux'ta da çalışır.
+Bir çağrının uygulamadan token'a kadar geçtiği katmanlar Şekil~\ref{fig:mimari}'de gösterilmiştir. Uygulamalar köprüye NCrypt üzerinden ulaşır. Komut satırı aracı bridge-cli ise aynı PKCS\#11 arka ucunu CNG olmadan kullanır.
 
 \begin{figure}[htbp]
 \centering
@@ -235,8 +235,6 @@ Anahtar sarmada köprü, KEK'in güvenilir olarak işaretlenmiş, sarılacak ana
 
 Token gerektiren bütün testlerde, PKCS\#11 arayüzünü yazılımla sunan SoftHSM2 kullanılmıştır. KSP'nin testleri bir Windows 11 Pro (derleme 10.0.26300) sanal makinesinde, SoftHSM2 2.5.0 x64 ile yapılmıştır. Köprü, MSVC (Visual Studio 18 Build Tools) ile Windows SDK, Cryptographic Provider Development Kit (CPDK) ve OASIS PKCS\#11 v2.40 başlıkları kullanılarak derlenmiştir. Buradaki beş CTest senaryosundan biri KSP'nin ikili arayüzünü, biri de PIN kanalını sınar.
 
-Linux testleri GitHub Actions üzerinde, Ubuntu 24.04 ve SoftHSM2 2.6.1 ile çalıştırılmıştır. Buradaki üç CTest senaryosundan biri token'da RSA-2048, P-256, P-384 ve P-521 anahtarları oluşturur ve SHA-256, SHA-384 ve SHA-512 özetleriyle atılan 15 imzayı OpenSSL ile doğrular. Özet değiştirildiğinde her imzanın reddedildiği de denetlenir. Yanlış PIN, eksik token ve eksik anahtar aynı senaryoda denenir.
-
 \subsection{Mekanizma ve eşzamanlılık testleri}
 
 Mekanizma testi (bridge-mechanism-tests) köprüyü sıradan bir uygulama gibi NCrypt üzerinden çağırır. Desteklenen anahtar boyutu, eğri ve özet birleşimlerini dener, kapsam dışı isteklerin reddedildiğini de denetler. Atılan imzalar BCrypt ile ayrıca doğrulanır, token'daki nesnelerin öznitelikleri köprüye başvurulmadan doğrudan PKCS\#11 ile okunur. Token'ın desteklemediği bir mekanizmaya bağlı satırlar raporda atlandı olarak gösterilir.
@@ -282,9 +280,7 @@ ile hesaplanmıştır. Buna göre ortanca $T_{0{,}5}$ sıradaki 501., $T_{0{,}95
 
 \subsection{CTest, mekanizma ve eşzamanlılık testleri}
 
-Linux'taki üç CTest senaryosu 24 Aralık 2026'da geçmiştir. Köprünün AD CS denemelerinden sonraki hali Linux'ta henüz sınanmamıştır.
-
-Windows'taki beş CTest senaryosu köprünün son haliyle geçmiştir. Aynı kodla 30 Aralık 2026'da yapılan mekanizma testinde 120 satırın 107'si geçmiş, 13'ü atlanmış, hiçbiri başarısız olmamıştır (Tablo~\ref{tab:mekanizma}). Atlananların 12'si RSA-OAEP satırıdır. SoftHSM2, CKM\_RSA\_PKCS\_OAEP mekanizmasını yalnızca SHA-1 özetiyle kabul eder, köprü ise SHA-1 özetli OAEP'i reddeder. İkisinin ortak desteklediği bir özet olmadığından köprünün şifre çözme işlevinin doğru çalıştığı gösterilememiştir. Bu grupta geçen tek satır, etiketli OAEP isteğinin reddedildiğini denetler.
+Beş CTest senaryosu 30 Aralık 2026'da köprünün son haliyle geçmiştir. Aynı gün, aynı kodla yapılan mekanizma testinde 120 satırın 107'si geçmiş, 13'ü atlanmış, hiçbiri başarısız olmamıştır (Tablo~\ref{tab:mekanizma}). Atlananların 12'si RSA-OAEP satırıdır. SoftHSM2, CKM\_RSA\_PKCS\_OAEP mekanizmasını yalnızca SHA-1 özetiyle kabul eder, köprü ise SHA-1 özetli OAEP'i reddeder. İkisinin ortak desteklediği bir özet olmadığından köprünün şifre çözme işlevinin doğru çalıştığı gösterilememiştir. Bu grupta geçen tek satır, etiketli OAEP isteğinin reddedildiğini denetler.
 
 Atlanan son satır, eğri boyundan uzun bir özeti köprünün kısalttığını sınar. SoftHSM2 uzun özeti kendisi de kısalttığından köprünün bu davranışı onunla ayırt edilemez. Uzun özeti reddeden bir test modülüyle (strict-ecdsa-shim) 18 Aralık 2026'da yapılan ayrı bir koşuda bu satır da geçmiştir.
 
