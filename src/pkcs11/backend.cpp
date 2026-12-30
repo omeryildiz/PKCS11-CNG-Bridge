@@ -299,6 +299,21 @@ Bytes Backend::new_id(CK_SESSION_HANDLE session) {
   }
   throw Error(CKR_GENERAL_ERROR, "unique CKA_ID");
 }
+bool Backend::can_generate(CK_KEY_TYPE type, unsigned bits) {
+  if (type != CKK_RSA && type != CKK_EC) return false;
+  std::lock_guard<std::mutex> lock(module_->mutex);
+  auto f = module_->f;
+  if (!f->C_GenerateKeyPair || !f->C_DestroyObject || !f->C_GenerateRandom) return false;
+  auto usable = [&](CK_MECHANISM_TYPE mechanism, CK_FLAGS needed) {
+    CK_MECHANISM_INFO info{};
+    if (f->C_GetMechanismInfo(slot_, mechanism, &info) != CKR_OK || !(info.flags & needed)) return false;
+    // Bazı modüller sınır bildirmez (0); o zaman boy elenmez.
+    return bits >= info.ulMinKeySize && (!info.ulMaxKeySize || bits <= info.ulMaxKeySize);
+  };
+  if (type == CKK_EC) return usable(CKM_EC_KEY_PAIR_GEN, CKF_GENERATE_KEY_PAIR) && usable(CKM_ECDSA, CKF_SIGN);
+  return usable(CKM_RSA_PKCS_KEY_PAIR_GEN, CKF_GENERATE_KEY_PAIR) &&
+         (usable(CKM_RSA_PKCS, CKF_SIGN) || usable(CKM_RSA_PKCS_PSS, CKF_SIGN));
+}
 Key Backend::generate(const KeySpec& spec) {
   if (spec.label.empty() || spec.label.find('\0') != std::string::npos) throw Error(CKR_ARGUMENTS_BAD, "key label");
   // Tek rol: imza ya da şifre çözme; şifre çözme yalnızca RSA'da.

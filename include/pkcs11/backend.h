@@ -79,6 +79,9 @@ class Backend {
   // Anahtar çiftini token'da üretir: 16 baytlık rastgele CKA_ID (C_GenerateRandom),
   // CKA_SENSITIVE=TRUE ve istenen rol. Giriş yapılmış olmalıdır.
   Key generate(const KeySpec& spec);
+  // Token bu türde imza anahtarı üretebilir ve onunla imza atabilir mi? Mekanizma
+  // bilgisinden okunur; giriş gerektirmez, token'da nesne oluşturmaz.
+  bool can_generate(CK_KEY_TYPE type, unsigned bits);
   // Dışarıdan getirilen anahtar çiftini token'a yazar (Adım 5): yeni 16 baytlık
   // CKA_ID, CKA_SENSITIVE=TRUE, istenen rol. Giriş yapılmış olmalıdır.
   Key import(const ImportedKey& key);

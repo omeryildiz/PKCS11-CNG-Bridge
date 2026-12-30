@@ -49,3 +49,5 @@
   `NCRYPT_LENGTHS_PROPERTY`. AD CS needs both to list the provider and its key lengths.
 - Services without a visible desktop can get the PIN from an administrator: the bridge
   waits on a local named pipe and the new `bridge-pin` tool sends the PIN.
+- The algorithm list also reports the signing key types the token can generate, not only
+  those of existing keys. AD CS did not offer ECDSA on a token without an ECDSA key.

@@ -383,17 +383,30 @@ SECURITY_STATUS WINAPI enum_keys(NCRYPT_PROV_HANDLE p, LPCWSTR scope, NCryptKeyN
     result->dwLegacyKeySpec = k.can_sign ? AT_SIGNATURE : AT_KEYEXCHANGE; result->dwFlags = NCRYPT_MACHINE_KEY_FLAG; ++e.next; *out = result; return ERROR_SUCCESS;
   });
 }
+// Sağlayıcının algoritmaları ve işlemleri: token'daki anahtarların rolleri ile token'ın
+// üretebildiği imza anahtarı türleri. İkincisi olmadan, içinde henüz o türden anahtar olmayan
+// bir token'da uygulamalar (ör. AD CS kurulumu) algoritmayı seçenek olarak göremez.
+std::map<std::wstring, DWORD> algorithm_operations(Provider& p) {
+  std::map<std::wstring, DWORD> names;
+  for (const auto& k : p.backend->keys())
+    names[algorithm(k)] |= (k.can_sign ? NCRYPT_SIGNATURE_OPERATION : 0u) | (k.can_decrypt ? NCRYPT_ASYMMETRIC_ENCRYPTION_OPERATION : 0u);
+  for (const unsigned bits : {2048u, 3072u, 4096u})
+    if (p.backend->can_generate(CKK_RSA, bits)) names[BCRYPT_RSA_ALGORITHM] |= NCRYPT_SIGNATURE_OPERATION;
+  const std::pair<unsigned, const wchar_t*> curves[] = {
+      {256u, BCRYPT_ECDSA_P256_ALGORITHM}, {384u, BCRYPT_ECDSA_P384_ALGORITHM}, {521u, BCRYPT_ECDSA_P521_ALGORITHM}};
+  for (const auto& [bits, name] : curves)
+    if (p.backend->can_generate(CKK_EC, bits)) names[name] |= NCRYPT_SIGNATURE_OPERATION;
+  return names;
+}
 SECURITY_STATUS WINAPI enum_algorithms(NCRYPT_PROV_HANDLE p, DWORD operations, DWORD* count, NCryptAlgorithmName** out, DWORD f) {
   return call([&]() -> SECURITY_STATUS {
     flags(f); provider(p); if (!count || !out) return NTE_INVALID_PARAMETER; *count = 0; *out = nullptr;
-    // Her algoritma için token'daki anahtarların rollerinden gelen işlemler:
-    // imza rolü → imza, şifre çözme rolü (RSA) → asimetrik şifreleme.
+    // İmza rolü → imza, şifre çözme rolü (RSA) → asimetrik şifreleme.
     std::map<std::wstring, DWORD> names;
     const auto owner = provider(p);
-    for (const auto& k : owner->backend->keys()) {
-      DWORD ops = (k.can_sign ? NCRYPT_SIGNATURE_OPERATION : 0u) | (k.can_decrypt ? NCRYPT_ASYMMETRIC_ENCRYPTION_OPERATION : 0u);
+    for (auto [name, ops] : algorithm_operations(*owner)) {
       if (operations) ops &= operations;
-      if (ops) names[algorithm(k)] |= ops;
+      if (ops) names[name] = ops;
     }
     if (names.empty()) return ERROR_SUCCESS;
     std::size_t size = names.size() * sizeof(NCryptAlgorithmName);
@@ -413,7 +426,7 @@ SECURITY_STATUS WINAPI is_supported(NCRYPT_PROV_HANDLE p, LPCWSTR name, DWORD f)
   return call([&]() -> SECURITY_STATUS {
     flags(f); if (!name) return NTE_INVALID_PARAMETER;
     const auto owner = provider(p);
-    for (const auto& k : owner->backend->keys()) if ((k.can_sign || k.can_decrypt) && equal(name, algorithm(k))) return ERROR_SUCCESS;
+    for (const auto& [supported, ops] : algorithm_operations(*owner)) if (ops && supported == name) return ERROR_SUCCESS;
     return NTE_NOT_SUPPORTED;
   });
 }
