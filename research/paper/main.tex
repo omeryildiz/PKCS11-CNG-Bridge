@@ -37,7 +37,7 @@ e-posta}
 \maketitle
 
 \begin{abstract}
-Donanım token'ları özel anahtar işlemlerini PKCS\#11 arayüzü üzerinden sunar, Windows uygulamaları ise bu işlemler için CNG arayüzünü kullanır; bu iki arayüz birbiriyle konuşmaz. Bu çalışmada, CNG çağrılarını PKCS\#11 çağrılarına çeviren bir anahtar depolama sağlayıcısı (KSP) geliştirilmiştir. Köprüye token içinde anahtar üretme ve silme, RSA-OAEP ile şifre çözme, PKCS\#8/BCRYPT biçimli anahtarların içe aktarılması ve güvenilir bir AES anahtarıyla (KEK) anahtar taşıma işlevleri eklenmiş; eşzamanlı PIN isteklerini birbirine bekleten bir kilitleme hatası ile istemci çıkışında oluşan bir çökme giderilmiştir. Köprü SoftHSM2 2.5.0 üzerinde, 120 satırlık bir mekanizma kabul testi ve 9 senaryolu bir eşzamanlılık testiyle sınanmıştır: 107 satır geçmiş, 0 satır başarısız olmuş, 13 satır atlanmış, eşzamanlılık testinin 9 senaryosunun tamamı geçmiştir. Atlanan satırların 12'si, SoftHSM2'nin SHA-2 özetli OAEP'i desteklememesi nedeniyle doğrulanamayan RSA-OAEP satırlarıdır. Köprü ayrıca Windows Server 2022 üzerinde Active Directory Certificate Services (AD CS) ile denenmiş, AD CS token'da üretilen RSA-2048 ve ECDSA P-256 anahtarlarıyla sertifika vermiştir. Fiziksel HSM ve akıllı kartlar denenmemiştir.
+Donanım token'ları özel anahtar işlemlerini PKCS\#11 arayüzü üzerinden sunar, Windows uygulamaları ise bu işlemler için CNG arayüzünü kullanır; bu iki arayüz birbiriyle konuşmaz. Bu çalışmada, CNG çağrılarını PKCS\#11 çağrılarına çeviren bir anahtar depolama sağlayıcısı (KSP) geliştirilmiştir. Köprüye token içinde anahtar üretme ve silme, RSA-OAEP ile şifre çözme, PKCS\#8/BCRYPT biçimli anahtarların içe aktarılması ve güvenilir bir AES anahtarıyla (KEK) anahtar taşıma işlevleri eklenmiş; eşzamanlı PIN isteklerini birbirine bekleten bir kilitleme hatası ile istemci çıkışında oluşan bir çökme giderilmiştir. Köprü SoftHSM2 2.5.0 üzerinde, 120 satırlık bir mekanizma kabul testi ve 9 senaryolu bir eşzamanlılık testiyle sınanmıştır: 107 satır geçmiş, 0 satır başarısız olmuş, 13 satır atlanmış, eşzamanlılık testinin 9 senaryosunun tamamı geçmiştir. Atlanan satırların 12'si, SoftHSM2'nin SHA-2 özetli OAEP'i desteklememesi nedeniyle doğrulanamayan RSA-OAEP satırlarıdır. Köprü ayrıca Windows Server 2022 üzerinde Active Directory Certificate Services (AD CS) ile denenmiş, AD CS token'da üretilen RSA-2048 ve ECDSA P-256 anahtarlarıyla sertifika vermiştir. İçinde 44 nesne bulunan bir SoftHSM2 token'ında köprü, her imzaya doğrudan PKCS\#11 çağrısına göre yaklaşık 3,1--3,2 ms eklemiştir. Fiziksel HSM ve akıllı kartlar denenmemiştir.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -55,7 +55,7 @@ Köprünün başlangıç sürümü yalnızca anahtar listeleme, imza atma ve aç
 \item Token içinde anahtar üretme ve silme, RSA-OAEP ile şifre çözme, PKCS\#8/BCRYPT biçimli anahtarların içe aktarılması ve güvenilir bir AES anahtarıyla (KEK) anahtar taşıma işlevlerinin eklenmesi;
 \item eşzamanlı isteklerin PIN penceresi nedeniyle birbirini bekletmesine ve istemci süreci kapanırken oluşan bir çökmeye yol açan iki hatanın giderilmesi;
 \item köprünün AD CS \cite{adcs} ile çalışması için gereken değişikliklerin yapılması ve masaüstü olmayan servislere PIN iletilmesi için bir yöntem geliştirilmesi;
-\item köprünün SoftHSM2 \cite{softhsm} üzerinde 120 satırlık bir mekanizma kabul testi, 9 senaryolu bir eşzamanlılık testi ve bir AD CS kabul testiyle sınanması.
+\item köprünün SoftHSM2 \cite{softhsm} üzerinde 120 satırlık bir mekanizma kabul testi, 9 senaryolu bir eşzamanlılık testi ve bir AD CS kabul testiyle sınanması, imza süresine eklediği yükün ölçülmesi.
 \end{itemize}
 
 Doğrulama SoftHSM2 ile sınırlı olduğundan, bazı sonuçlar (örneğin SHA-2 özetli RSA-OAEP) test ortamının kısıtlarına bağlıdır; bu kısıtlar VIII. Bölüm'de ayrıca ele alınmaktadır.
@@ -184,6 +184,10 @@ Süreç çıkışı testi iki ayrı istemciyle yapılır: biri tüm tanıtıcıl
 
 AD CS testi, etki alanına bağlı olmayan bir sanal makinede, Windows Server 2022 Standard Evaluation (derleme 10.0.20348) ve SoftHSM2 2.5.0 ile yapılmıştır. AD CS, bağımsız kök CA (Standalone Root CA) olarak önce RSA-2048, sonra ECDSA P-256 anahtarıyla kurulmuş, iki kurulumda da CA anahtarı köprü üzerinden token'da üretilmiştir. Sertifikalar certreq ile istenmiş, certutil ve ayrı bir makinede OpenSSL 4.1.0 ile doğrulanmıştır. Token'ın çıkarılması, SoftHSM2'nin token klasörünün adı değiştirilerek taklit edilmiştir.
 
+İmza süresi, bridge-sign-benchmark adlı bir programla ölçülmüştür. Program aynı token anahtarıyla üç yoldan imza atar: (i) doğrudan yolda anahtar bir kez aranır ve her imzada yalnızca C\_SignInit ile C\_Sign çağrılır; (ii) arka uç yolunda köprünün PKCS\#11 arka ucu CNG katmanı olmadan çağrılır; (iii) köprü yolunda bir Windows uygulaması gibi NCryptSignHash çağrılır. RSA anahtarlarında PKCS\#1 v1.5 dolgusu ve SHA-256, P-256, P-384 ve P-521 anahtarlarında sırasıyla SHA-256, SHA-384 ve SHA-512 uzunluğunda özetler kullanılmıştır. Özet hazır verildiğinden özetleme süresi ölçüme girmez; anahtar üretimi ve PIN girişi de ölçümün dışındadır.
+
+Her anahtar türü ve her yol için 20 ısınma imzasından sonra 1000 imzanın süresi QueryPerformanceCounter ile tek tek ölçülmüştür. İmzalar tek iş parçacığında atılmış, üç yol her turda dönüşümlü sırayla çalıştırılarak zamanla değişen sistem yükünün tek bir yolu etkilemesi önlenmeye çalışılmıştır. Her yolun son imzası açık anahtarla doğrulanmıştır. Ölçüm 30 Aralık 2026'da, iki sanal işlemcili (Intel Core Ultra 7 155H) ve 8 GB bellekli bir Windows 11 sanal makinesinde, SoftHSM2 2.5.0 ve release derlemesiyle yapılmıştır. Token'da ölçüm anahtarları dışında 44 nesne vardır.
+
 \section{Sonuçlar}
 
 Linux tarafında, varsayılan derlemedeki üç CTest senaryosu da geçmiştir; aynı üç senaryo, Windows CI'nin kullandığı sürümü sabitlenmiş OASIS v2.40 başlıklarıyla release modunda tekrar çalıştırıldığında da geçmiştir. Linux testleri, AD CS için yapılan değişikliklerden önceki sürümle çalıştırılmıştır.
@@ -258,6 +262,34 @@ Token'ın geri konması & PIN girilince CRL imzalandı \\
 
 PIN girilmediğinde CA imza atmadan durmuş, ancak olay günlüğüne yanıltıcı bir hata kodu yazmıştır: köprü süre dolunca NTE\_UI\_REQUIRED döndürür, AD CS ise NTE\_NOT\_SUPPORTED kaydeder. Bu farkın nedeni belirlenememiştir. Her iki kurulum da 267 numaralı uyarıyla tamamlanmıştır; AD CS anahtara Windows erişim izni yazmak ister, köprü bu özelliği desteklemez.
 
+İmza sürelerinin ortancaları Tablo~\ref{tab:hiz}'te verilmiştir. Fark sütunu, köprü ile doğrudan yol arasındaki farktır. Köprü, anahtar türünden bağımsız olarak her imzaya 3,1--3,2 ms eklemiştir. Bu sabit yük, imzanın kendisi kısa sürdüğünde oransal olarak büyür: RSA-4096'da süre yaklaşık 1,7 katına, P-256'da yaklaşık 26 katına çıkmıştır. Köprü yolunda imzaların \%95'i, ortancanın en çok 0,6 ms üzerinde kalan bir sürede tamamlanmıştır.
+
+\begin{table}[htbp]
+\caption{İmza Süreler\ki{}n\ki{}n Ortancaları (ms)}
+\label{tab:hiz}
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\columnwidth}{|Y|r|r|r|r|}
+\hline
+\textbf{Anahtar} & \textbf{Doğrudan} & \textbf{Arka uç} & \textbf{Köprü} & \textbf{Fark} \\
+\hline
+RSA-2048 & 0,969 & 4,079 & 4,076 & 3,107 \\
+\hline
+RSA-3072 & 2,235 & 5,392 & 5,403 & 3,168 \\
+\hline
+RSA-4096 & 4,411 & 7,576 & 7,578 & 3,167 \\
+\hline
+P-256 & 0,125 & 3,237 & 3,241 & 3,116 \\
+\hline
+P-384 & 0,800 & 3,973 & 3,977 & 3,177 \\
+\hline
+P-521 & 1,570 & 4,750 & 4,768 & 3,198 \\
+\hline
+\end{tabularx}
+\end{table}
+
+Arka uç ile köprü yollarının ortancaları arasındaki fark 0,02 ms'yi geçmemiştir; ek sürenin neredeyse tamamı CNG katmanından değil, arka uçtan gelir. Arka uç her imzada mekanizma bilgisini sorgular, özel anahtarı CKA\_ID ile yeniden arar ve anahtarın özniteliklerini okur; doğrudan yolda bu adımlar yoktur. Aynı ölçüm başka nesne içermeyen bir token'da, yol başına 200 imzayla yapıldığında fark 0,60--0,66 ms'ye inmiştir. Bu sonuç, ek sürenin token'daki nesne sayısıyla arttığını ve büyük bölümünün anahtar aramasından geldiğini düşündürür; adımların süreleri ayrı ayrı ölçülmemiştir.
+
 \section{Sınırlamalar}
 
 Köprü, bazı PKCS\#11/CNG işlevlerini bilinçli olarak desteklemez: düz metin özel anahtar dışa aktarımı, PKCS\#1 v1.5 ve ham RSA şifre çözme, etiketli OAEP, anahtar anlaşması, CKA\_ALWAYS\_AUTHENTICATE ile bağlama özgü kimlik doğrulama, korumalı kimlik doğrulama yolları ve token'ın otomatik yeniden bağlanması ya da sağlayıcı değişikliği bildirimleri. Desteklenmeyen bir işlem her zaman açık bir hatayla döner; köprü hiçbir işlemi yazılımda tamamlamaya çalışmaz.
@@ -266,13 +298,15 @@ Bütün testlerde token olarak SoftHSM2 kullanılmıştır, Windows testlerinde 
 
 AD CS testi tek bir sunucuda, etki alanı olmadan ve bağımsız kök CA ile yapılmıştır. Kurumsal CA (Enterprise CA), P-384 ve P-521 anahtarlı CA, kilitli PIN ve token'ın fiziksel olarak çıkarılması denenmemiştir. .NET CNG ve SignTool ile birlikte çalışma da sınanmamıştır.
 
+İmza süreleri tek bir sanal makinede, tek iş parçacığıyla ve bir yazılım token'ıyla ölçülmüştür. Fiziksel bir HSM'de hem imza hem arama süresi farklı olacağından, bu değerler başka bir modüle genellenemez.
+
 Bir süreç başına yalnızca bir modül ve bir benzersiz etikete sahip token yapılandırılabilir; aynı süreçte birden fazla token eşzamanlı kullanılamaz.
 
 \section{Sonuç}
 
 Bu çalışmada, PKCS\#11 token'larını Windows CNG uygulamalarına bağlayan bir KSP'ye anahtar üretme, silme, RSA-OAEP ile şifre çözme, PKCS\#8/BCRYPT anahtar içe aktarma ve güvenilir bir KEK ile anahtar taşıma işlevleri eklenmiş; eşzamanlı PIN isteklerini birbirine bekleten bir kilitleme hatası ve istemci çıkışında oluşan bir çökme giderilmiştir. SoftHSM2 2.5.0 üzerinde yapılan 120 satırlık mekanizma kabul testinde 107 satır geçmiş, 0 satır başarısız olmuş, 13 satır atlanmış, eşzamanlılık testinin 9 senaryosunun tamamı geçmiştir. RSA-OAEP ile şifre çözme, SoftHSM2 SHA-2 özetli OAEP'i desteklemediği için doğrulanamamıştır.
 
-AD CS, köprü üzerinden token'da üretilen RSA-2048 ve ECDSA P-256 anahtarlarıyla sertifika vermiş, yeniden başlatmadan sonra PIN girilince çalışmaya devam etmiştir. Bunun için köprüde dört değişiklik yapılmış, masaüstü olmayan servislere PIN'in yönetici tarafından iletilmesi sağlanmıştır. Sıradaki adım, aynı testlerin PIN'i kilitleyebilen fiziksel bir token ya da HSM ile tekrarlanması ve PIN girilmediğinde AD CS'nin yazdığı hata kodunun nedeninin bulunmasıdır.
+AD CS, köprü üzerinden token'da üretilen RSA-2048 ve ECDSA P-256 anahtarlarıyla sertifika vermiş, yeniden başlatmadan sonra PIN girilince çalışmaya devam etmiştir. Bunun için köprüde dört değişiklik yapılmış, masaüstü olmayan servislere PIN'in yönetici tarafından iletilmesi sağlanmıştır. Köprünün her imzaya eklediği süre 44 nesneli bir token'da 3,1--3,2 ms ölçülmüştür; bulunan anahtarın tanıtıcısını imzalar arasında saklamak bu süreyi kısaltabilir, ancak henüz denenmemiştir. Sıradaki adım, aynı testlerin PIN'i kilitleyebilen fiziksel bir token ya da HSM ile tekrarlanması ve PIN girilmediğinde AD CS'nin yazdığı hata kodunun nedeninin bulunmasıdır.
 
 \begin{thebibliography}{99}
 
