@@ -149,3 +149,14 @@ for each other by design, and the test does not treat that as a failure.
 - Verify reinstall and process restart after configuration changes. Test vendor
   shutdown behavior: the module is retained until process exit and calls must
   not race an external C_Finalize.
+
+## Signing benchmark
+
+`bridge-sign-benchmark.exe [rounds]` (default 1000) signs with the same token key in
+three ways and prints median and 95th percentile times: PKCS#11 called directly with a
+cached key handle, the bridge's PKCS#11 backend, and `NCryptSignHash`. It needs an
+installed provider. The bridge shows its PIN dialog once. The tool generates RSA
+2048/3072/4096 and P-256/384/521 keys named `hiz-olcumu-...` and deletes each one after
+measuring it; if the process is killed, the current key stays in the token. The last
+signature of each path is verified. Times depend on the module and on the number of
+objects in the token, so SoftHSM2 results do not describe a physical HSM.

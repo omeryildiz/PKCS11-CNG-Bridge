@@ -51,3 +51,5 @@
   waits on a local named pipe and the new `bridge-pin` tool sends the PIN.
 - The algorithm list also reports the signing key types the token can generate, not only
   those of existing keys. AD CS did not offer ECDSA on a token without an ECDSA key.
+- Added `bridge-sign-benchmark`, which compares signing times through CNG, the PKCS#11
+  backend and direct PKCS#11 calls.

@@ -123,6 +123,12 @@ if(PKCS11_CNG_BUILD_KSP)
   target_compile_definitions(bridge-mechanism-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_compile_options(bridge-mechanism-tests PRIVATE /W4 /permissive- /EHsc /utf-8)
   target_link_libraries(bridge-mechanism-tests PRIVATE pkcs11_bridge bcrypt ncrypt advapi32)
+  # İmza hızı ölçümü: kurulu köprü ve token ister, elle çalıştırılır (docs/windows-testing.md).
+  add_executable(bridge-sign-benchmark tests/windows/sign_benchmark.cpp)
+  target_include_directories(bridge-sign-benchmark PRIVATE src/windows)
+  target_compile_definitions(bridge-sign-benchmark PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(bridge-sign-benchmark PRIVATE /W4 /permissive- /EHsc /utf-8)
+  target_link_libraries(bridge-sign-benchmark PRIVATE pkcs11_bridge ncrypt advapi32)
   # Thread güvenliği testleri: köprü test-gate-shim.dll ile kurulmuş olmalı, bu yüzden
   # CTest'e eklenmez, elle çalıştırılır (docs/windows-testing.md).
   add_library(test_gate_shim SHARED tests/windows/gate_shim.cpp)
