@@ -181,6 +181,10 @@ yeniden başladığında PIN'i tekrar girmeniz gerekir.
 Bu örnek `CngKey.Open` ve RSA/ECDSA CNG sınıflarıyla imza oluşturup doğrular.
 Windows üzerinde çalıştırılması bekleyen kabul testlerindendir.
 
+Pencereli bir örnek uygulama da var: `bridge-demo.exe` yalnızca CNG çağrılarıyla
+token'daki anahtarları listeler, yeni anahtar üretir ve dosya imzalar. Kaynak kodu ve
+gösterim adımları [examples/cng-demo/README.md](../examples/cng-demo/README.md) içinde.
+
 ## 7. Windows sertifika deposu ve SignTool
 
 Anahtarınızın açık kısmıyla eşleşen, uygun kullanım uzantılarına sahip DER X.509
