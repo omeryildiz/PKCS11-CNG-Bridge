@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Added the portable C++17 build/test foundation.
 - Added typed RSA/ECDSA algorithm registry and capability filtering.
