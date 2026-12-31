@@ -1,0 +1,472 @@
+\documentclass[conference]{IEEEtran}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[turkish]{babel}
+\usepackage{cite}
+\usepackage{graphicx}
+\usepackage{url}
+\usepackage{amsmath}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{tikz}
+\usetikzlibrary{fit}
+% Mimari şeklindeki kutular ve oklar
+\tikzset{
+  kutu/.style={draw, rounded corners=2pt, align=center, font=\footnotesize, text width=3.8cm, minimum height=0.75cm},
+  yankutu/.style={kutu, text width=2.1cm},
+  ok/.style={->, >=stealth, semithick},
+  etiket/.style={font=\scriptsize}
+}
+% Eşit genişlikte, sola yaslı tablo sütunu
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+% Küçük büyük harfli başlıklarda noktalı İ
+\makeatletter
+\DeclareRobustCommand{\ki}{{\fontsize{\strip@pt\dimexpr0.8\dimexpr\f@size pt\relax\relax}{\f@baselineskip}\fontshape{n}\selectfont\.I}}
+\makeatother
+
+\begin{document}
+% IEEEtran'ın İngilizce bıraktığı başlık
+\renewcommand{\IEEEkeywordsname}{Anahtar Kelimeler}
+
+\title{PKCS\#11 Token'larının CNG Uygulamalarında Kullanılması İçin Bir Anahtar Depolama Sağlayıcısı: Geliştirme ve Test Sonuçları}
+
+\author{
+\IEEEauthorblockN{Merve Sueda Aydın, Kağan Can Şit, Ahmet Hekim, Ömer Yıldız}
+\IEEEauthorblockA{Bölüm, Üniversite\\
+Şehir, Ülke\\
+e-posta}
+}
+
+\maketitle
+
+\begin{abstract}
+Donanım token'ları özel anahtar işlemlerini PKCS\#11 arayüzüyle sunar. Microsoft'un Cryptography API: Next Generation (CNG) arayüzünü kullanan uygulamalar ise kalıcı anahtarlara anahtar depolama sağlayıcıları (Key Storage Provider, KSP) üzerinden erişir. Bu çalışmada, CNG çağrılarını PKCS\#11 çağrılarına çeviren PKCS11 CNG Bridge adlı bir KSP geliştirilmiştir. Sağlayıcı, token'daki RSA ve ECDSA anahtarlarıyla imza atar; token içinde anahtar üretme ve silme, anahtar içe aktarma ve güvenilir bir AES anahtarıyla anahtar taşıma işlemlerini de destekler. PIN penceresi açıkken PIN gerektirmeyen çağrılar beklemez; masaüstü olmayan servislere ise PIN yerel bir kanaldan iletilir. SoftHSM2 2.5.0 ile yapılan mekanizma testinin 120 satırından 107'si geçmiş, 13'ü atlanmış, hiçbiri başarısız olmamıştır. Atlanan satırların 12'si RSA-OAEP'e aittir: şifre çözme işlevi yazılmış, ancak SoftHSM2 SHA-2 özetli OAEP'i desteklemediği için doğrulanamamıştır. Active Directory Certificate Services (AD CS), bu sağlayıcıyla token'da üretilen RSA-2048 ve ECDSA P-256 anahtarlarını kullanarak sertifika vermiştir. Ölçüm anahtarları dışında 44 nesne içeren bir token'da sağlayıcı, ortanca imza süresini doğrudan PKCS\#11 çağrısına göre 3,1--3,2 ms uzatmıştır. Fiziksel bir donanım güvenlik modülü (HSM) ya da akıllı kart denenmemiştir.
+\end{abstract}
+
+\begin{IEEEkeywords}
+PKCS\#11, CNG, anahtar depolama sağlayıcısı, SoftHSM2, AD CS, donanım güvenlik modülü
+\end{IEEEkeywords}
+
+\section{G\ki{}r\ki{}ş}
+
+Donanım güvenlik modülleri (HSM), akıllı kartlar ve USB token'lar özel anahtarı cihazın içinde tutar. Uygulamaların bu cihazlara imza attırmak ya da şifre çözdürmek için kullandığı standart arayüz PKCS\#11'dir \cite{pkcs11}. Windows ise uygulamalarına Cryptography API: Next Generation (CNG) arayüzünü sunar. CNG'de kalıcı anahtarlara, ncrypt.dll'in yönlendirdiği anahtar depolama sağlayıcıları (Key Storage Provider, KSP) üzerinden erişilir \cite{cng}. İşletim sistemiyle gelen KSP'ler anahtarı yazılımda, akıllı kartta ya da TPM gibi bir güvenlik işlemcisinde tutar \cite{yerlesik}, ancak hiçbiri PKCS\#11 modülü yüklemez. Bu nedenle, üreticisi KSP ya da akıllı kart sürücüsü (minidriver) sağlamayan bir PKCS\#11 token'ı CNG tabanlı uygulamalarda doğrudan kullanılamaz.
+
+Bu çalışmada, böyle token'ları CNG'ye bağlamak için PKCS11 CNG Bridge adlı açık kaynaklı bir KSP geliştirilmiştir \cite{kopru}. Bildirinin kalanında bu sağlayıcı köprü olarak anılacaktır. Uygulamanın sağlayıcı olarak köprüyü seçmesi yeterlidir, PKCS\#11'i bilmesi gerekmez. Köprünün tasarımında iki kurala uyulmuştur. Token'daki özel anahtarla yapılan bütün işlemler token içinde kalır; token'ın desteklemediği bir işlem yazılımda tamamlanmaz, uygulamaya hata döner. PIN de kalıcı olarak saklanmaz.
+
+Çalışmanın katkıları şunlardır:
+\begin{itemize}
+\item anahtar listeleme, imza atma, açık anahtarı dışa aktarma, token içinde anahtar üretme ve silme, anahtar içe aktarma ve bir anahtar şifreleme anahtarı (key-encryption key, KEK) ile anahtar taşıma işlevlerini sunan açık kaynaklı bir KSP (RSA-OAEP ile şifre çözme de yazılmış, ancak henüz doğrulanamamıştır);
+\item PIN penceresi açıkken PIN gerektirmeyen çağrıları bekletmeyen bir kilit düzeni ve süreç çıkışında çökmeyi önleyen bir kapanış yöntemi;
+\item masaüstü olmayan servislere PIN ileten yerel bir kanal ve köprünün, Microsoft'un sertifika verme ve yönetme hizmeti olan Active Directory Certificate Services (AD CS) \cite{adcs} ile kullanılması;
+\item SoftHSM2 \cite{softhsm} ile yapılan mekanizma, eşzamanlılık ve AD CS testleri ile imza süresi ölçümü.
+\end{itemize}
+
+Bildirinin devamında sırasıyla benzer çalışmalar, köprünün mimarisi ve gerçekleştirilmesi, güvenlik varsayımları, test yöntemi, sonuçlar ve sınırlamalar ele alınmaktadır.
+
+\section{Benzer Çalışmalar}
+
+Bazı HSM üreticileri kendi cihazları için KSP sağlar. AWS, CloudHSM için CNG ve KSP sağlayıcıları sunar \cite{aws}. Thales'in Luna KSP'si, Luna'nın PKCS\#11 kütüphanesini (cryptoki.dll) CNG'ye bağladığı için yapı olarak köprüye benzer \cite{luna}. Ancak iki belge de üreticinin kendi HSM'siyle kullanımı anlatır, başka bir PKCS\#11 modülünden söz etmez.
+
+Akıllı kartlarda ise kart üreticisi, Microsoft'un akıllı kart KSP'si için minidriver adı verilen bir eklenti yazar ve CNG uygulamaları karta bu KSP üzerinden erişir \cite{minidriver}. OpenSC projesinin de bir minidriver'ı vardır \cite{opensc}. Bu yapıda uygulama ile kart arasında PKCS\#11 modülü yer almaz.
+
+İncelenen açık kaynaklı KSP'lerin her biri belirli bir sunucu, cihaz ya da istemci programıyla çalışır. Infisical KSP imza isteklerini ağ üzerinden Infisical sunucusuna gönderir \cite{infisical}. İmza anahtarı bu sunucuda ya da kullanıcının kendi HSM'inde tutulabilir \cite{infisicalsigner}. HSM kullanıldığında üreticinin PKCS\#11 modülünü, HSM'in bulunduğu ağda çalışan bir ağ geçidi programı yükler \cite{infisicalhsm}. RemoteKSP imza isteklerini HTTPS ile bir imza sunucusuna iletir \cite{remoteksp}. DiamondHSM KSP'nin içinde PKCS\#11 kodu bulunmakla birlikte bu kod Diamond-HSM cihazına bağlanır \cite{diamondhsm}. OpenCert'te ise sunucu, istenen bir üreticinin PKCS\#11 modülünü yükleyip anahtarları onun üzerinden kullanabilir \cite{opencert}. KSP'nin istekleri bu sunucuya yerel bir istemci programı ve HTTPS ile ulaşır.
+
+Aralık 2026'da GitHub'daki herkese açık depolarda, KSP arayüzüne özgü fonksiyon ve yapı adlarıyla kod araması yapılmıştır. Bu aramada, seçilen bir PKCS\#11 modülünü uygulamanın sürecine doğrudan yükleyen başka bir KSP bulunamamıştır. Söz edilen çözümler Tablo~\ref{tab:karsilastirma}'de karşılaştırılmıştır.
+
+\begin{table*}[htbp]
+\caption{CNG İç\ki{}n Anahtar Sağlayan Çözümler\ki{}n Karşılaştırması}
+\label{tab:karsilastirma}
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{|Y|Y|Y|Y|}
+\hline
+\textbf{Çözüm} & \textbf{Özel anahtarın yeri} & \textbf{Bağlantı} & \textbf{Seçilen bir PKCS\#11 modülüyle çalışma} \\
+\hline
+AWS CloudHSM KSP \cite{aws} & AWS CloudHSM & Üreticinin istemcisi & Belirtilmiyor \\
+\hline
+Luna KSP \cite{luna} & Luna HSM & Luna'nın PKCS\#11 kütüphanesi & Belirtilmiyor \\
+\hline
+OpenSC minidriver \cite{opensc} & Akıllı kart & Minidriver & Hayır \\
+\hline
+Infisical KSP \cite{infisical,infisicalsigner,infisicalhsm} & Infisical sunucusu ya da kullanıcının HSM'i & Ağ üzerinden & Evet, modülü ağ geçidi yükler \\
+\hline
+RemoteKSP \cite{remoteksp} & İmza sunucusu (eToken, sertifika deposu ya da PFX) & HTTPS & Hayır \\
+\hline
+DiamondHSM KSP \cite{diamondhsm} & Diamond-HSM & Kendi içindeki PKCS\#11 kodu & Hayır \\
+\hline
+OpenCert KSP \cite{opencert} & Yerel bilgisayar, TPM ya da OpenCert sunucusu & Yerel istemci, sunucuya HTTPS & Evet, modülü sunucu yükler \\
+\hline
+Bu çalışma & PKCS\#11 token'ı & Üreticinin PKCS\#11 modülü & Evet, modülü köprü yükler (SoftHSM2 ile denendi) \\
+\hline
+\end{tabularx}
+\end{table*}
+
+PKCS\#11 arayüzünün kendisine yönelik saldırılar da bilinmektedir. Clulow, hem şifre çözme hem de anahtar sarma (key wrapping) yetkisi verilmiş bir $K$ anahtarıyla cihazdaki başka bir gizli $x$ anahtarının açık değerinin elde edilebildiğini göstermiştir \cite{clulow}. $x$ önce $K$ ile sarılır, çıkan $c$ değeri de sıradan bir veri gibi yine $K$ ile çözdürülür:
+\begin{equation}
+c = E_{K}(x), \qquad x = D_{K}(c).
+\label{eq:clulow}
+\end{equation}
+Bortolozzo vd. inceledikleri 17 ticari token'ın 9'unu saldırılara açık, 8'ini ise işlevleri çok kısıtlı bulmuştur \cite{bortolozzo}.
+
+\section{M\ki{}mar\ki{}}
+
+Bir çağrının uygulamadan token'a kadar geçtiği katmanlar Şekil~\ref{fig:mimari}'de gösterilmiştir. Uygulamalar köprüye NCrypt üzerinden ulaşır. Komut satırı aracı bridge-cli ise aynı PKCS\#11 arka ucunu CNG olmadan kullanır.
+
+\begin{figure}[htbp]
+\centering
+% Türkçe babel bu karakterleri özel yapar, TikZ ile çakışmaması için kapatılır
+\shorthandoff{=:!}
+\begin{tikzpicture}
+\node[kutu] (uyg) at (0,0) {CNG uygulaması / AD CS};
+\node[kutu] (ncrypt) at (0,-1.35) {NCrypt (ncrypt.dll)};
+\node[kutu] (ksp) at (0,-2.85) {KSP (PKCS11KSP.dll)};
+\node[kutu] (arka) at (0,-4.05) {PKCS\#11 arka ucu};
+\node[kutu] (modul) at (0,-5.55) {Üreticinin PKCS\#11 modülü};
+\node[kutu] (token) at (0,-6.9) {Token (özel anahtar)};
+\node[yankutu] (pin) at (4.6,-2.85) {bridge-pin\\(yönetici)};
+\node[yankutu] (cli) at (4.6,-4.05) {bridge-cli\\(komut satırı)};
+\node[draw, dashed, inner sep=5pt, fit=(ksp)(arka)] (kopru) {};
+\node[etiket, rotate=90, anchor=south] at (kopru.west) {Köprü};
+\draw[ok] (uyg) -- node[etiket, right] {CNG çağrıları} (ncrypt);
+\draw[ok] (ncrypt) -- (ksp);
+\draw[ok] (ksp) -- (arka);
+\draw[ok] (arka) -- (modul);
+\node[etiket, anchor=west] at (0,-4.88) {PKCS\#11 çağrıları};
+\draw[ok] (modul) -- (token);
+\draw[ok, dashed] (pin) -- node[etiket, above, pos=0.4] {PIN} (ksp);
+\draw[ok] (cli) -- (arka);
+\end{tikzpicture}
+\caption{Köprünün mimarisi. Kesikli ok, masaüstü olmayan servislerde PIN'in izlediği yolu gösterir.}
+\label{fig:mimari}
+\end{figure}
+
+Kullanılacak modülün yolu ve token'ın etiketi, makine genelinde geçerli iki kayıt defteri değerinden okunur. Arka uç modülü yükler, gerekli PKCS\#11 fonksiyonlarının bulunduğunu denetler, modülü başlatır ve etiketi eşleşen token'ı seçer. Aynı etiketi taşıyan iki token varsa hata döner. İmza ve okuma işlemleri salt okunur bir oturumda yapılır, token'a yazan işlemler için ise gerektiğinde ayrı bir okuma-yazma oturumu açılır. Modül süreçte bir kez yüklenir ve bütün sağlayıcı tanıtıcıları tarafından paylaşılır.
+
+Paylaşılan veriler ayrı kilitlerle korunur ve PIN penceresi açıkken bu kilitlerin hiçbiri tutulmaz:
+\begin{itemize}
+\item Tanıtıcı tablosu kilidi, yalnızca tablolara yapılan kısa erişimler sırasında tutulur. PKCS\#11 çağrıları bu kilidin dışında yapılır.
+\item Anahtar kilidi her anahtar tanıtıcısı için ayrıdır ve o tanıtıcının değişebilen ayarlarını korur.
+\item Adlandırma kilidi, ad denetimini ve hemen ardından gelen anahtar oluşturma adımını birlikte kapsar. Böylece iki iş parçacığı aynı adla anahtar oluşturamaz.
+\item Modül kilidi, birkaç PKCS\#11 çağrısından oluşan işlemlerin birbirine karışmasını önler. Aynı modüle giden imzalar bu nedenle sırayla yapılır.
+\end{itemize}
+Başlayan bir işlem, kullandığı sağlayıcı ve anahtar için kendi referansını tutar. Uygulama tanıtıcıyı bu sırada kapatsa bile işlem tamamlanır.
+
+Anahtar adı onaltılık bir değerse önce CKA\_ID ile aranır. Ad onaltılık değilse ya da eşleşen anahtar bulunamazsa CKA\_LABEL ile arama yapılır ve aynı etiketi taşıyan birden fazla anahtar varsa istek reddedilir. Anahtarın rolü, yani imza için mi şifre çözme için mi kullanılacağı, açık anahtar nesnesindeki CKA\_VERIFY ve CKA\_ENCRYPT özniteliklerinden okunur. İmza rolü olmayan bir anahtarla imza istenirse PIN sorulmadan hata döner.
+
+KSP, Microsoft'un resmi ncrypt.h ve ncrypt\_provider.h başlıklarındaki tanımlar kullanılarak yazılmıştır. C++ istisnaları KSP sınırında yakalanıp hata koduna çevrilir. Köprünün yazılımda yaptığı kriptografik işlemler imza doğrulama ve OAEP ile şifrelemedir. Bunlar özel anahtar gerektirmez ve token'dan okunan açık anahtarla BCrypt'te yapılır.
+
+\section{Gerçekleşt\ki{}rme}
+
+\subsection{Anahtar işlemleri}
+
+Uygulama, token'daki anahtarları NCryptEnumKeys ile listeler ve NCryptSignHash ile imza attırır. RSA anahtarlarıyla PKCS\#1 v1.5 ve PSS, eliptik eğri anahtarlarıyla ECDSA imzası atılabilir; hepsinde SHA-256, SHA-384 ve SHA-512 özetleri desteklenir. Özeti uygulama hesaplar, token imzalar.
+
+RSA'da token imzayı, dolgu eklenmiş özetin tam sayı karşılığı $m$ üzerinden hesaplar \cite{rfc8017}:
+\begin{equation}
+s = m^{d} \bmod N.
+\label{eq:rsa}
+\end{equation}
+$N$ modülüs, $d$ özel anahtardır. PSS'te köprü, standarttaki sınır olan $\lceil (|N|-1)/8 \rceil - h - 2$ bayttan uzun tuz isteyen çağrıları reddeder. $|N|$ modülüsün bit, $h$ özetin bayt uzunluğudur.
+
+ECDSA'da özet eğriden uzunsa yalnızca baştaki bitleri kullanılır \cite{fips186}. Köprü bu kısaltmayı token'a bırakmaz, $H$ özetinin ilk $L$ baytını gönderir:
+\begin{equation}
+H' = H_1 H_2 \cdots H_L, \qquad L = \min(h, \lceil \ell/8 \rceil).
+\label{eq:kisaltma}
+\end{equation}
+$\ell$ eğrinin bit cinsinden boyudur. Örneğin P-256 anahtarı SHA-384 özetiyle kullanıldığında 48 baytlık özetin ilk 32 baytı imzalanır. Token, $H'$ değerinin tam sayı karşılığı $z$ ile $(r, s)$ imzasını hesaplar:
+\begin{equation}
+r = x_{kG} \bmod q, \qquad s = k^{-1}(z + r d) \bmod q.
+\label{eq:ecdsa}
+\end{equation}
+$G$ eğrinin üreteç noktası, $q$ onun mertebesi, $k$ her imzada yeniden seçilen gizli sayı, $x_{kG}$ de $kG$'nin $x$ koordinatıdır.
+
+İki imzada da köprü token'a özeti gönderir ve yalnızca imzayı geri alır; $d$ ve $k$ token'dan çıkmaz. Açık anahtar ise NCryptExportKey ile, PIN istenmeden dışa aktarılır.
+
+Token içinde anahtar üretmek için uygulama NCryptCreatePersistedKey ve NCryptFinalizeKey fonksiyonlarını çağırır. RSA'da 2048, 3072 ve 4096 bit, ECDSA'da P-256, P-384 ve P-521 desteklenir. Köprü her yeni anahtara 16 baytlık rastgele bir CKA\_ID ve tek bir rol verir, anahtarın CNG'deki adını CKA\_LABEL olarak yazar, özel anahtarı da CKA\_SENSITIVE ile işaretler. NCryptDeleteKey, çiftin açık ve özel nesnelerini token'dan siler.
+
+NCryptDecrypt, RSA-OAEP ile şifrelenmiş veriyi token'a çözdürecek şekilde yazılmıştır. Köprü burada SHA-256, SHA-384 ve SHA-512 özetlerini kabul eder, SHA-1'i reddeder. Bu işlevin neden doğrulanamadığı VII. Bölüm'de açıklanmıştır.
+
+NCryptImportKey, anahtarı şifrelenmemiş PKCS\#8 ya da CNG'nin BCRYPT\_\allowbreak RSAFULLPRIVATE\_\allowbreak BLOB ve BCRYPT\_\allowbreak ECCPRIVATE\_\allowbreak BLOB biçimlerinde alır. Gelen anahtar ayrıştırılır ve C\_CreateObject ile token'a yazılır. Aksi belirtilmedikçe anahtar imza rolünü alır ve dışa aktarılamaz. Bu ayarları değiştirmek isteyen uygulama, NCRYPT\_DO\_NOT\_FINALIZE\_FLAG bayrağıyla anahtarın token'a yazılmasını erteleyebilir.
+
+Anahtar taşımada özel anahtar, güvenilir (CKA\_TRUSTED) bir AES KEK ve CKM\_AES\_KEY\_WRAP\_PAD mekanizmasıyla token içinde sarılır, alıcı tarafta da token içinde açılır. Sarılmış veri açık anahtarla birlikte gönderilir. Alıcı taraftaki köprü, açılan özel anahtar $d'$ ile bu açık anahtarın eşleştiğini denetler. RSA'da ikisinin modülüsü karşılaştırılır. Eliptik eğride özel anahtar nesnesi açık noktayı içermediği için köprü, token'a 32 baytlık rastgele bir $u$ değeri imzalatır ve imzayı gelen açık nokta $Q$ ile doğrular:
+\begin{equation}
+V_{Q}\bigl(u,\, S_{d'}(u)\bigr) = 1.
+\label{eq:eslesme}
+\end{equation}
+$S$ imzalamayı, $V$ doğrulamayı gösterir. Eşleşmeyen anahtar token'dan silinir. Taşınan bir anahtar yeniden taşınamaz.
+
+Köprünün yanında yardımcı programlar da yazılmıştır. bridge-register sağlayıcıyı CNG'ye kaydeder, bridge-certificate ise bir sertifikayı token'daki anahtarına bağlayıp kullanıcının sertifika deposuna ekler. bridge-cli'de anahtar listeleme, üretme, silme, imza atma ve şifre çözme komutları vardır. bridge-demo, CNG üzerinden anahtar üretip dosya imzalayan örnek bir masaüstü uygulamasıdır.
+
+\subsection{Eşzamanlılık ve süreç çıkışı}
+
+PIN penceresi, kullanıcı yanıt verene kadar açık kalır. Geliştirmenin başında her köprü çağrısı süreç genelinde tek olan bir kilidi baştan sona tuttuğundan, bu süre boyunca token'la ilgisi olmayanlar dahil bütün çağrılar bekliyordu. III. Bölüm'de anlatılan kilit düzeni bu sorunu çözmek için kurulmuştur ve PIN gerektirmeyen çağrılar pencereyi beklemez. Aynı anda birden fazla iş parçacığı PIN isterse tek pencere açılır ve sonucu hepsi için geçerli olur.
+
+Testler sırasında, köprüyü yükleyen programların kapanırken çöktüğü de görülmüştür. İşletim sistemi, kapanış sırasında PKCS\#11 modülünü köprüden önce kapatabilmektedir. Köprünün bundan sonra yaptığı C\_Finalize ve C\_CloseSession çağrıları SoftHSM2 içinde 0xC0000409 koduyla çökmeye neden oluyordu. Bu nedenle köprü süreç çıkışında bu çağrıları yapmaz, kalan belleği işletim sistemine bırakır.
+
+\subsection{AD CS ile çalışma}
+
+Köprü AD CS ile denenirken dört eksik bulunmuş ve giderilmiştir:
+\begin{itemize}
+\item AD CS, sağlayıcıyı NCRYPT\_SILENT\_FLAG bayrağıyla açar. Köprü bu bayrağı reddettiği için AD CS'nin sağlayıcı listesinde görünmüyordu.
+\item AD CS'nin desteklenen anahtar uzunluklarını okuduğu NCRYPT\_LENGTHS\_PROPERTY özelliği köprüde yoktu.
+\item AD CS servis olarak çalıştığından köprünün açtığı PIN penceresini kimse göremiyor, sertifika yetkilisi (CA) isteklere cevap vermiyordu.
+\item Algoritma listesinde yalnızca token'da anahtarı bulunan türler yer alıyordu. ECDSA anahtarı olmayan bir token'da AD CS kurulumu bu nedenle ECDSA'yı seçenek olarak göstermiyordu. Listeye token'ın üretebildiği imza anahtarı türleri de eklenmiştir.
+\end{itemize}
+
+PIN sorunu yerel bir adlandırılmış kanalla (named pipe) çözülmüştür. Görünür masaüstü olmayan bir süreçte köprü pencere açmaz, bu kanalı açıp PIN'i en çok 10 dakika bekler. Yönetici PIN'i bridge-pin aracıyla gönderir. Girilen PIN yanlışsa köprü yeni denemeyi beklemeye devam eder. PIN saklanmadığından, servis her yeniden başladığında yöneticinin onu tekrar girmesi gerekir.
+
+\section{Güvenl\ki{}k}
+
+Köprü, makinenin yöneticisine ve üreticinin PKCS\#11 modülüne güvenir. Modül uygulamanın sürecine yüklendiği için kötü niyetli bir modül sürecin belleğini ve PIN'i okuyabilir; köprü buna karşı bir yalıtım sağlamaz. Yönetici, modül dosyasını ve köprünün kayıt defterindeki ayarlarını yetkisiz değişikliğe karşı korumalıdır.
+
+PIN diske ya da kayıt defterine yazılmaz, köprünün PIN için kullandığı arabellekler işlemden sonra silinir. Yanlış PIN kendiliğinden yeniden denenmez. Birkaç iş parçacığı aynı pencereyi beklerken PIN yanlış girilirse token'a yalnızca bir giriş denemesi yapılır.
+
+PIN kanalına yalnızca SYSTEM hesabı ve yöneticiler bağlanabilir, ağdan gelen bağlantılar reddedilir. Köprü aynı adla önceden açılmış bir kanala rastlarsa hata döndürür. bridge-pin de PIN'i göndermeden önce, kanalı açan sürecin yöneticiye gösterdiği süreç olduğunu doğrular. Kanal, PIN'i makinenin yöneticisine karşı korumaz.
+
+PKCS\#11'de giriş süreç genelinde geçerlidir. Giriş yapıldıktan sonra aynı süreçteki başka bir kod da token'daki anahtarları kullanabilir. Köprü neyin imzalandığını denetlemez, bu sorumluluk uygulamaya aittir.
+
+Anahtar sarmada köprü, KEK'in güvenilir olarak işaretlenmiş, sarılacak anahtarın da taşınabilir olarak üretilmiş ya da içe aktarılmış olmasını şart koşar. KEK'e şifre çözme yetkisi verilip verilmediğine ise bakmaz. \eqref{eq:clulow}'deki saldırıyı önlemek için KEK'e bu yetkiyi vermemek token yöneticisinin sorumluluğundadır.
+
+İçe aktarılan özel anahtar token'a yazılana kadar süreç belleğinde şifresiz durur. Köprü ayrıştırma sırasında oluşan kopyayı siler, uygulamadaki kopyayı silmek uygulamaya kalır. Köprü bağımsız bir güvenlik incelemesinden geçmemiştir.
+
+\section{Test Yöntem\ki{}}
+
+\subsection{Ortam}
+
+Token gerektiren bütün testlerde, PKCS\#11 arayüzünü yazılımla sunan SoftHSM2 kullanılmıştır. KSP'nin testleri bir Windows 11 Pro (derleme 10.0.26300) sanal makinesinde, SoftHSM2 2.5.0 x64 ile yapılmıştır. Köprü, MSVC (Visual Studio 18 Build Tools) ile Windows SDK, Cryptographic Provider Development Kit (CPDK) ve OASIS PKCS\#11 v2.40 başlıkları kullanılarak derlenmiştir. Buradaki beş CTest senaryosundan biri KSP'nin ikili arayüzünü, biri de PIN kanalını sınar.
+
+\subsection{Mekanizma ve eşzamanlılık testleri}
+
+Mekanizma testi (bridge-mechanism-tests) köprüyü sıradan bir uygulama gibi NCrypt üzerinden çağırır. Desteklenen anahtar boyutu, eğri ve özet birleşimlerini dener, kapsam dışı isteklerin reddedildiğini de denetler. Atılan imzalar BCrypt ile ayrıca doğrulanır, token'daki nesnelerin öznitelikleri köprüye başvurulmadan doğrudan PKCS\#11 ile okunur. Token'ın desteklemediği bir mekanizmaya bağlı satırlar raporda atlandı olarak gösterilir.
+
+Eşzamanlılık testi (bridge-concurrency-tests) KSP'nin fonksiyon tablosunu doğrudan çağırır. PKCS\#11 modülü olarak, çağrıları SoftHSM2'ye ileten ve seçilen bir çağrıyı test izin verene kadar bekletebilen test-gate-shim kullanılır. Böylece bir token işlemi sürerken diğer çağrıların beklemediği, zamanlamaya güvenmeden denetlenebilir. Dokuz senaryo arasında ortak PIN penceresi, işlem sürerken tanıtıcının kapatılması, aynı adla eşzamanlı iki üretim ve dört iş parçacığının aynı anda onar imza atması bulunur.
+
+Süreç çıkışı testi için biri tanıtıcılarını kapatan, diğeri açık bırakan iki istemci çalıştırılmış, çalışma süreleri ve çıkış kodları kaydedilmiştir.
+
+\subsection{AD CS testi}
+
+AD CS testi, etki alanına bağlı olmayan ve SoftHSM2 2.5.0 kurulu bir Windows Server 2022 Standard Evaluation (derleme 10.0.20348) sanal makinesinde yapılmıştır. AD CS bağımsız kök CA (Standalone Root CA) olarak önce RSA-2048, sonra ECDSA P-256 anahtarıyla kurulmuş, iki CA anahtarı da köprü üzerinden token'da üretilmiştir. Kurulumlarda, özel anahtara erişilirken PIN sorulmasına izin veren AllowAdministratorInteraction seçeneği açılmıştır. RSA adımları, algoritma listesine üretilebilen anahtar türleri eklenmeden önce yapılmıştır. Sertifikalar certreq ile istenmiş, certutil ile ve ayrı bir makinede OpenSSL 4.1.0 ile doğrulanmıştır. Token'ın çıkarılması, SoftHSM2'nin token klasörünün adı değiştirilerek taklit edilmiştir.
+
+\subsection{İmza süresi ölçümü}
+
+İmza süresi, aynı token anahtarıyla üç yoldan imza atan bridge-sign-benchmark programıyla ölçülmüştür:
+\begin{itemize}
+\item Doğrudan yolda anahtar bir kez aranır, her imzada yalnızca C\_SignInit ve C\_Sign çağrılır.
+\item Arka uç yolunda köprünün PKCS\#11 arka ucu CNG olmadan çağrılır.
+\item Köprü yolunda, bir CNG uygulamasının yapacağı gibi NCryptSignHash çağrılır.
+\end{itemize}
+
+RSA imzalarında PKCS\#1 v1.5 dolgusu kullanılmıştır. Özet uzunluğu RSA ve P-256'da SHA-256, P-384'te SHA-384, P-521'de SHA-512 ile aynıdır. Özetleme, anahtar üretimi ve PIN girişi ölçüme girmez.
+
+Her anahtar türü ve yol için 20 ısınma imzasının ardından $n = 1000$ imza atılmıştır. $i$. imzanın milisaniye cinsinden süresi, QueryPerformanceCounter sayacıyla
+\begin{equation}
+t_i = 1000\,(b_i - a_i)/f
+\label{eq:sure}
+\end{equation}
+olarak bulunmuştur. $a_i$ ve $b_i$ sayacın imzadan önceki ve sonraki değerleri, $f$ ise saniyedeki artışıdır. Süreler küçükten büyüğe $t_{(1)}, \dots, t_{(n)}$ diye sıralandığında $p$ oranındaki yüzdelik
+\begin{equation}
+T_p = t_{(j)}, \qquad j = 1 + \bigl\lfloor p\,(n-1) + \tfrac{1}{2} \bigr\rfloor
+\label{eq:yuzdelik}
+\end{equation}
+ile hesaplanmıştır. Buna göre ortanca $T_{0{,}5}$ sıradaki 501., $T_{0{,}95}$ ise 950. süredir. Köprünün eklediği süre $\Delta$ ve köprü yolunun doğrudan yola oranı $R$ ortancalardan hesaplanmıştır:
+\begin{equation}
+\Delta = T_{0{,}5}^{\text{köprü}} - T_{0{,}5}^{\text{doğrudan}}, \qquad R = T_{0{,}5}^{\text{köprü}} / T_{0{,}5}^{\text{doğrudan}}.
+\label{eq:fark}
+\end{equation}
+
+İmzalar tek iş parçacığında atılmıştır. Sistem yükündeki bir değişimin tek bir yolu etkilememesi için yolların sırası her turda değiştirilmiş, her yolun son imzası da açık anahtarla doğrulanmıştır. Ölçüm 30 Aralık 2026'da, KSP testlerinin yapıldığı sanal makinede (iki sanal işlemci, Intel Core Ultra 7 155H, 8 GB bellek) release derlemesiyle yapılmıştır. Token'da ölçüm anahtarları dışında 44 nesne vardır.
+
+\section{Sonuçlar}
+
+\subsection{CTest, mekanizma ve eşzamanlılık testleri}
+
+Beş CTest senaryosu 30 Aralık 2026'da köprünün son haliyle geçmiştir. Aynı gün, aynı kodla yapılan mekanizma testinde 120 satırın 107'si geçmiş, 13'ü atlanmış, hiçbiri başarısız olmamıştır (Tablo~\ref{tab:mekanizma}). Atlananların 12'si RSA-OAEP satırıdır. SoftHSM2, CKM\_RSA\_PKCS\_OAEP mekanizmasını yalnızca SHA-1 özetiyle kabul eder, köprü ise SHA-1 özetli OAEP'i reddeder. İkisinin ortak desteklediği bir özet olmadığından köprünün şifre çözme işlevinin doğru çalıştığı gösterilememiştir. Bu grupta geçen tek satır, etiketli OAEP isteğinin reddedildiğini denetler.
+
+Atlanan son satır, eğri boyundan uzun bir özeti köprünün kısalttığını sınar. SoftHSM2 uzun özeti kendisi de kısalttığından köprünün bu davranışı onunla ayırt edilemez. Uzun özeti reddeden bir test modülüyle (strict-ecdsa-shim) 18 Aralık 2026'da yapılan ayrı bir koşuda bu satır da geçmiştir.
+
+\begin{table}[htbp]
+\caption{Mekan\ki{}zma Kabul Test\ki{} Sonuçları}
+\label{tab:mekanizma}
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\columnwidth}{|Y|r|r|}
+\hline
+\textbf{İşlev} & \textbf{Geçti} & \textbf{Atlandı} \\
+\hline
+İmza (RSA PKCS\#1 v1.5, RSA-PSS, ECDSA) & 27 & 1 \\
+\hline
+Açık anahtarın dışa aktarılması & 9 & 0 \\
+\hline
+RSA-OAEP & 1 & 12 \\
+\hline
+Anahtar üretme ve silme & 16 & 0 \\
+\hline
+Anahtar içe aktarma & 17 & 0 \\
+\hline
+KEK ile anahtar taşıma & 7 & 0 \\
+\hline
+Anahtar adı ve rol kontrolleri & 10 & 0 \\
+\hline
+Kapsam dışı isteklerin reddi & 20 & 0 \\
+\hline
+\textbf{Toplam} & \textbf{107} & \textbf{13} \\
+\hline
+\end{tabularx}
+\end{table}
+
+Eşzamanlılık testinin dokuz senaryosu da 30 Aralık 2026'da geçmiştir. Süreç çıkışındaki çökme giderilmeden önce, köprüyü yükleyen her istemci 22--24 saniye bekledikten sonra çöküyordu. Çökme giderildikten sonra 24 Aralık 2026'da yapılan testte iki istemci de 1--2 saniyede 0 koduyla kapanmış, olay günlüğüne yeni bir çökme kaydı düşmemiştir.
+
+\subsection{AD CS}
+
+CA, iki anahtar türüyle de sertifika vermiş ve sertifika iptal listesi (CRL) imzalamıştır (Tablo~\ref{tab:adcs}). RSA anahtarıyla SHA-384, SHA-512 ve RSA-PSS ayarlarında imzalanan üç CRL ile ECDSA anahtarıyla imzalanan CRL, OpenSSL ile doğrulanmıştır. RSA ile imzalanan CRL'lerin birer baytı değiştirildiğinde OpenSSL üçünü de reddetmiştir.
+
+\begin{table}[htbp]
+\caption{AD CS Kabul Test\ki{} Sonuçları}
+\label{tab:adcs}
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\columnwidth}{|Y|Y|}
+\hline
+\textbf{Senaryo} & \textbf{Sonuç} \\
+\hline
+RSA-2048 CA ile sertifika & Verildi, doğrulandı \\
+\hline
+ECDSA P-256 CA ile sertifika & Verildi, doğrulandı \\
+\hline
+SHA-384, SHA-512, RSA-PSS & CRL imzalandı, doğrulandı \\
+\hline
+Sunucunun yeniden başlatılması & PIN girilince sertifika verildi \\
+\hline
+Yanlış PIN & Reddedildi, doğru PIN ile devam etti \\
+\hline
+PIN girilmemesi & 20 dakika sonra durdu (NTE\_NOT\_SUPPORTED) \\
+\hline
+CA çalışırken token yok & İmza reddedildi (NTE\_BAD\_KEYSET) \\
+\hline
+Token yokken başlatma & Başlamadı (NTE\_DEVICE\_NOT\_READY) \\
+\hline
+Token'ın geri konması & PIN girilince CRL imzalandı \\
+\hline
+\end{tabularx}
+\end{table}
+
+RSA kurulumunda anahtarın yazılımda tutulmadığı da denetlenmiştir. CA yapılandırmasında sağlayıcı olarak köprü görünmektedir ve Microsoft'un yazılım sağlayıcılarında CA'nın adını taşıyan bir anahtar bulunmamıştır. Denetim anahtar adına bakılarak yapılmıştır.
+
+PIN girilmediğinde CA imza atmamış ve 20 dakika sonra durmuştur. Bu süre, köprünün 10 dakikalık beklemesinin iki kez dolmasına karşılık gelir. Köprü süre dolunca NTE\_UI\_REQUIRED döndürdüğü halde olay günlüğüne NTE\_NOT\_SUPPORTED yazılmıştır. İkinci denemede de aynı sonuç alınmış, nedeni bulunamamıştır.
+
+İki kurulum da, köprü AD CS'nin anahtara yazmak istediği erişim iznini desteklemediği için 267 numaralı uyarıyla bitmiştir.
+
+\subsection{İmza süresi}
+
+İmza sürelerinin ortancaları ile \eqref{eq:fark}'deki $\Delta$ ve $R$ değerleri Tablo~\ref{tab:hiz}'te verilmiştir. Köprü altı anahtar türünde de ortanca süreyi 3,1--3,2 ms uzatmıştır. Bu ek süreyle RSA-4096 imzası doğrudan yoldakinin yaklaşık 1,7 katı, doğrudan yolda 0,125 ms süren P-256 imzası ise yaklaşık 26 katı sürmektedir. Köprü yolunda imzaların \%95'i ortancadan en çok 0,6 ms uzun sürmüştür.
+
+\begin{table}[htbp]
+\caption{İmza Süreler\ki{}n\ki{}n Ortancaları (ms) ve $R$ Oranı}
+\label{tab:hiz}
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\columnwidth}{|Y|r|r|r|r|r|}
+\hline
+\textbf{Anahtar} & \textbf{Doğrudan} & \textbf{Arka uç} & \textbf{Köprü} & $\boldsymbol{\Delta}$ & $\boldsymbol{R}$ \\
+\hline
+RSA-2048 & 0,969 & 4,079 & 4,076 & 3,107 & 4,2 \\
+\hline
+RSA-3072 & 2,235 & 5,392 & 5,403 & 3,168 & 2,4 \\
+\hline
+RSA-4096 & 4,411 & 7,576 & 7,578 & 3,167 & 1,7 \\
+\hline
+P-256 & 0,125 & 3,237 & 3,241 & 3,116 & 25,9 \\
+\hline
+P-384 & 0,800 & 3,973 & 3,977 & 3,177 & 5,0 \\
+\hline
+P-521 & 1,570 & 4,750 & 4,768 & 3,198 & 3,0 \\
+\hline
+\end{tabularx}
+\end{table}
+
+Arka uç ile köprü yollarının ortancaları arasındaki fark 0,02 ms'nin altında kaldığına göre ek sürenin neredeyse tamamı arka uçta geçmektedir. Arka uç her imzada mekanizma bilgisini sorgular, özel anahtarı CKA\_ID ile yeniden arar ve özniteliklerini okur. Aynı ölçüm başka nesne içermeyen bir token'da, yol başına 200 imzayla yapıldığında $\Delta$ 0,60--0,66 ms çıkmıştır. 44 nesneli ve boş token'da bulunan farklar $\Delta_{44}$ ve $\Delta_{0}$ ile gösterilirse nesne başına ek süre
+\begin{equation}
+\beta = (\Delta_{44} - \Delta_{0})/44
+\label{eq:nesne}
+\end{equation}
+altı anahtar türünde 0,056--0,059 ms olur. 44 nesneli token'daki ek sürenin yaklaşık beşte dördü, nesne sayısıyla artan bu kısımdır. Artışın anahtar aramasından kaynaklandığı düşünülmektedir. Yalnızca iki nesne sayısı denendiği ve adımların süreleri ayrı ayrı ölçülmediği için bu yorum doğrulanmamıştır.
+
+\section{Sınırlamalar}
+
+Köprü özel anahtarı düz metin olarak dışa aktarmaz. PKCS\#1 v1.5 ve ham RSA ile şifre çözme, etiketli OAEP, anahtar anlaşması, her işlemde PIN isteyen anahtarlar (CKA\_ALWAYS\_AUTHENTICATE), PIN'in cihazın tuş takımından girilmesi ve çıkarılan token'a otomatik yeniden bağlanma da desteklenmez. Bir makinede tek bir modül ve tek bir token yapılandırılabilir.
+
+Sonuçlar bir yazılım token'ıyla alındığı için fiziksel bir HSM ya da akıllı kart için geçerli sayılamaz. İmza süreleri de tek bir sanal makineye ve SoftHSM2'ye özgüdür. RSA-OAEP ile şifre çözme henüz hiçbir token'da doğrulanmamıştır.
+
+AD CS tek bir sunucuda, etki alanı olmadan denenmiştir. Kurumsal CA (Enterprise CA), P-384 ve P-521 anahtarlı CA, kilitli PIN ve token'ın fiziksel olarak çıkarılması test edilmemiştir. Köprünün .NET ve SignTool ile kullanımı ve bridge-certificate aracı da sınanmamıştır.
+
+\section{Sonuç}
+
+Bu çalışmada, PKCS\#11 token'larını CNG uygulamalarına açan bir KSP geliştirilmiştir. AD CS, köprü aracılığıyla kendi KSP'si olmayan bir token'da anahtar üretmiş, sertifika ve CRL imzalamıştır. Bunun için AD CS kurulumunda köprünün sağlayıcı olarak seçilmesi ve PIN sorulmasına izin verilmesi yeterli olmuştur. Buna karşılık sunucu her yeniden başladığında, bir yönetici PIN'i girene kadar CA imza atamaz.
+
+Sıradaki adım, testlerin PIN'i kilitleyebilen ve SHA-2 özetli OAEP'i destekleyen fiziksel bir token ya da HSM ile tekrarlanmasıdır. PIN girilmediğinde olay günlüğüne neden farklı bir hata kodu yazıldığı da araştırılacaktır. İmza başına eklenen süreyi kısaltmak için, bulunan özel anahtarın nesne tanıtıcısını imzalar arasında saklamak denenebilir.
+
+\begin{thebibliography}{99}
+
+\bibitem{pkcs11}
+OASIS, ``PKCS \#11 Cryptographic Token Interface Base Specification Version 2.40,'' OASIS Standard, 14 Nisan 2015. [Çevrimiçi]. Erişim adresi: \url{https://docs.oasis-open.org/pkcs11/pkcs11-base/v2.40/os/pkcs11-base-v2.40-os.html}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{cng}
+Microsoft, ``Key Storage and Retrieval,'' Microsoft Learn. [Çevrimiçi]. Erişim adresi: \url{https://learn.microsoft.com/en-us/windows/win32/seccng/key-storage-and-retrieval}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{yerlesik}
+Microsoft, ``CNG Key Storage Providers,'' Microsoft Learn. [Çevrimiçi]. Erişim adresi: \url{https://learn.microsoft.com/en-us/windows/win32/seccertenroll/cng-key-storage-providers}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{kopru}
+Ö. Yıldız, ``PKCS11 CNG Bridge,'' 2026. [Çevrimiçi]. Erişim adresi: \url{https://github.com/omeryildiz/PKCS11-CNG-Bridge}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{adcs}
+Microsoft, ``What is Active Directory Certificate Services?'' Microsoft Learn. [Çevrimiçi]. Erişim adresi: \url{https://learn.microsoft.com/en-us/windows-server/identity/ad-cs/active-directory-certificate-services-overview}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{softhsm}
+``SoftHSM version 2.'' [Çevrimiçi]. Erişim adresi: \url{https://github.com/softhsm/SoftHSMv2}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{aws}
+AWS, ``Cryptography API: Next Generation (CNG) and key storage providers (KSP) for AWS CloudHSM.'' [Çevrimiçi]. Erişim adresi: \url{https://docs.aws.amazon.com/cloudhsm/latest/userguide/ksp-v3-library.html}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{luna}
+Thales, ``Luna KSP for CNG Registration Utilities.'' [Çevrimiçi]. Erişim adresi: \url{https://thalesdocs.com/dpod/services/luna_cloud_hsm/extern/client_guides/Content/sdk/microsoft/ksp_cng.htm}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{minidriver}
+Microsoft, ``Smart Card Minidrivers,'' Microsoft Learn. [Çevrimiçi]. Erişim adresi: \url{https://learn.microsoft.com/en-us/windows-hardware/drivers/smartcard/smart-card-minidrivers}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{opensc}
+OpenSC Project, ``MS BaseCSP MiniDriver.'' [Çevrimiçi]. Erişim adresi: \url{https://www.github.com/OpenSC/OpenSC/wiki/MS-BaseCSP-MiniDriver-(for-Windows-XP,-Windows-Vista,-Windows-7)}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{infisical}
+Infisical, ``infisical-ksp.'' [Çevrimiçi]. Erişim adresi: \url{https://github.com/Infisical/infisical-ksp}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{infisicalsigner}
+Infisical, ``Signers,'' Infisical Docs. [Çevrimiçi]. Erişim adresi: \url{https://infisical.com/docs/documentation/platform/pki/code-signing/signers}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{infisicalhsm}
+Infisical, ``HSM connectors,'' Infisical Docs. [Çevrimiçi]. Erişim adresi: \url{https://infisical.com/docs/documentation/platform/pki/settings/hsm-connectors}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{remoteksp}
+Liam-Frost, ``RemoteKSP.'' [Çevrimiçi]. Erişim adresi: \url{https://github.com/Liam-Frost/RemoteKSP}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{diamondhsm}
+Diamond Key Security, ``diamondhsm-win-cng,'' 2019. [Çevrimiçi]. Erişim adresi: \url{https://github.com/DiamondKeySecurity/diamondhsm-win-cng}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{opencert}
+PIKACHUIM, ``OpenCert Manager.'' [Çevrimiçi]. Erişim adresi: \url{https://github.com/PIKACHUIM/OpenCert}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{clulow}
+J. Clulow, ``On the Security of PKCS\#11,'' CHES 2003, LNCS 2779, ss. 411--425.
+
+\bibitem{bortolozzo}
+M. Bortolozzo, M. Centenaro, R. Focardi ve G. Steel, ``Attacking and Fixing PKCS\#11 Security Tokens,'' ACM CCS 2010, ss. 260--269.
+
+\bibitem{rfc8017}
+K. Moriarty, B. Kaliski, J. Jonsson ve A. Rusch, ``PKCS \#1: RSA Cryptography Specifications Version 2.2,'' RFC 8017, Kasım 2016. [Çevrimiçi]. Erişim adresi: \url{https://www.rfc-editor.org/rfc/rfc8017}. Erişim tarihi: 30 Aralık 2026.
+
+\bibitem{fips186}
+NIST, ``Digital Signature Standard (DSS),'' FIPS 186-5, Şubat 2023. [Çevrimiçi]. Erişim adresi: \url{https://doi.org/10.6028/NIST.FIPS.186-5}. Erişim tarihi: 30 Aralık 2026.
+
+\end{thebibliography}
+
+\end{document}

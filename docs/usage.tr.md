@@ -159,6 +159,19 @@ Servisler ve `NCRYPT_SILENT_FLAG` kullanan uygulamalar PIN penceresi açamaz;
 proses/token oturumları arasında ortaktır. Başka bir prosesin CLI login'i sizin
 uygulamanızı login yapmış saymaz. Yanlış PIN otomatik tekrar denenmez.
 
+AD CS gibi bir servis sessiz bayrak kullanmadan imza isterse köprü, servisin ekranını
+kimse göremediği için pencere açmaz ve PIN'i en çok 10 dakika bekler. Bu sürede
+yönetici olarak açılmış bir PowerShell'de şunu çalıştırın:
+
+```powershell
+.\build\bridge-pin.exe
+```
+
+Araç PIN bekleyen programı, dosya yolunu ve hesabını gösterir. Doğru programsa `e`
+yazıp User PIN'i girin; PIN ekranda görünmez ve kaydedilmez. PIN yanlışsa aracı
+yeniden çalıştırın. Süre dolarsa işlem `NTE_UI_REQUIRED` ile biter. Servis her
+yeniden başladığında PIN'i tekrar girmeniz gerekir.
+
 .NET için repo içindeki örnek:
 
 ```powershell
@@ -167,6 +180,10 @@ uygulamanızı login yapmış saymaz. Yanlış PIN otomatik tekrar denenmez.
 
 Bu örnek `CngKey.Open` ve RSA/ECDSA CNG sınıflarıyla imza oluşturup doğrular.
 Windows üzerinde çalıştırılması bekleyen kabul testlerindendir.
+
+Pencereli bir örnek uygulama da var: `bridge-demo.exe` yalnızca CNG çağrılarıyla
+token'daki anahtarları listeler, yeni anahtar üretir ve dosya imzalar. Kaynak kodu ve
+gösterim adımları [examples/cng-demo/README.md](../examples/cng-demo/README.md) içinde.
 
 ## 7. Windows sertifika deposu ve SignTool
 

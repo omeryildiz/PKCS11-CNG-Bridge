@@ -17,6 +17,10 @@ int wmain(int argc, wchar_t** argv) {
     require(get(bridge::provider_name, &table, 0) == ERROR_SUCCESS && table);
     require(table->Version.MajorVersion == 1);
     require(table->OpenProvider && table->OpenKey && table->SignHash && table->EnumKeys && table->FreeBuffer);
+    // Sessiz bayrak kabul edilmeli (hata yalnızca yanlış addan gelir), başka bayrak reddedilmeli.
+    NCRYPT_PROV_HANDLE provider = 0;
+    require(table->OpenProvider(&provider, L"wrong provider", NCRYPT_SILENT_FLAG) == NTE_INVALID_PARAMETER);
+    require(table->OpenProvider(&provider, L"wrong provider", NCRYPT_MACHINE_KEY_FLAG) == NTE_BAD_FLAGS);
     require(table->FreeProvider(0) == NTE_INVALID_HANDLE);
     require(table->FreeKey(0, 0) == NTE_INVALID_HANDLE);
     require(table->FreeBuffer(nullptr) == NTE_INVALID_PARAMETER);

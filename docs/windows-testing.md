@@ -57,7 +57,7 @@ decryption, key generation, import, deletion, AES-KWP wrap/unwrap, public export
 and refusal of out-of-scope algorithms. Results are checked independently with
 BCrypt (public keys only) and by reading token attributes through PKCS#11.
 Features the bridge does not implement yet are reported as `HENUZ YOK`, not as
-failures. A recorded run (Windows 11, SoftHSM2 2.5.0) gave 106 passed, 0 failed,
+failures. A recorded run (Windows 11, SoftHSM2 2.5.0) gave 107 passed, 0 failed,
 0 not yet implemented and 13 skipped. The skipped rows are SHA-2 OAEP, which SoftHSM 2.5
 does not accept, and ECDSA truncation, which passes with the strict shim; see
 compatibility.md. Interface choices for those features are collected in the `contract`
@@ -93,6 +93,54 @@ $env:STRICT_ECDSA_SHIM_TARGET = 'C:\SoftHSM2\lib\softhsm2-x64.dll'
 
 The shim is a test tool only; never configure it for production use.
 
+## Concurrency (thread safety)
+
+`bridge-concurrency-tests.exe` calls the KSP function table in
+`build\PKCS11KSP.dll` directly. It does not go through the NCrypt router, so it
+exercises the bridge's own locking.
+
+It needs a token prepared with `--provision`, which provides the P-256 signing key
+`b1`. It also needs the test module `test-gate-shim.dll`, which forwards to the
+module named by `GATE_SHIM_TARGET`. The test can make one PKCS#11 function
+(`C_Sign`, `C_GenerateKeyPair` or `C_FindObjectsInit`) wait inside the module until
+the test releases it. This way the test knows that a token call is in progress
+without relying on timing.
+
+While a call waits, unrelated work must finish within 5 seconds. Otherwise the
+test releases the waiting call and reports `KALDI`. The checks are:
+
+- Opening a PIN dialog does not hold any lock. The test opens the dialog and
+  closes it itself. Do not type a PIN into it.
+- Two threads that need the PIN at the same time see one dialog. When it is
+  closed, both get NTE_USER_CANCELLED.
+- The thread that opened the dialog asks for the PIN again, through a message to
+  a hidden window on that thread. It gets NTE_UI_REQUIRED at once instead of
+  waiting on its own dialog. If it hangs, the test prints `KALDI` and exits,
+  because the hung thread cannot be released from outside.
+- A key handle can be freed after its provider handle. A second free, or a free
+  with another provider handle, gets NTE_INVALID_HANDLE.
+- A provider or key can be freed while a signature is in progress. The
+  signature still completes and verifies.
+- Two concurrent generations with the same name reach the token once. The other
+  generation gets `NTE_EXISTS`.
+- Freeing the provider while a key is being opened leaves no key handle.
+- Freed or orphaned enumeration state is rejected.
+- 40 parallel signatures verify.
+
+Like the mechanism tests, it reads the PIN from the console.
+
+```powershell
+# elevated, after uninstall.ps1:
+.\scripts\install.ps1 -ModulePath C:\path\build\test-gate-shim.dll -TokenLabel 'Token Label' -BuildDirectory C:\path\build
+# normal user:
+$env:SOFTHSM2_CONF = 'C:\SoftHSM2\etc\softhsm2.conf'
+$env:GATE_SHIM_TARGET = 'C:\SoftHSM2\lib\softhsm2-x64.dll'
+.\build\bridge-concurrency-tests.exe
+```
+
+Reinstall with the real module afterwards. Same-module PKCS#11 calls still wait
+for each other by design, and the test does not treat that as a failure.
+
 ## Uninstall and lifecycle
 
 - Close clients and run scripts/uninstall.ps1 as Administrator. Confirm only the
@@ -101,3 +149,14 @@ The shim is a test tool only; never configure it for production use.
 - Verify reinstall and process restart after configuration changes. Test vendor
   shutdown behavior: the module is retained until process exit and calls must
   not race an external C_Finalize.
+
+## Signing benchmark
+
+`bridge-sign-benchmark.exe [rounds]` (default 1000) signs with the same token key in
+three ways and prints median and 95th percentile times: PKCS#11 called directly with a
+cached key handle, the bridge's PKCS#11 backend, and `NCryptSignHash`. It needs an
+installed provider. The bridge shows its PIN dialog once. The tool generates RSA
+2048/3072/4096 and P-256/384/521 keys named `hiz-olcumu-...` and deletes each one after
+measuring it; if the process is killed, the current key stays in the token. The last
+signature of each path is verified. Times depend on the module and on the number of
+objects in the token, so SoftHSM2 results do not describe a physical HSM.

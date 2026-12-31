@@ -79,6 +79,9 @@ class Backend {
   // Anahtar çiftini token'da üretir: 16 baytlık rastgele CKA_ID (C_GenerateRandom),
   // CKA_SENSITIVE=TRUE ve istenen rol. Giriş yapılmış olmalıdır.
   Key generate(const KeySpec& spec);
+  // Token bu türde imza anahtarı üretebilir ve onunla imza atabilir mi? Mekanizma
+  // bilgisinden okunur; giriş gerektirmez, token'da nesne oluşturmaz.
+  bool can_generate(CK_KEY_TYPE type, unsigned bits);
   // Dışarıdan getirilen anahtar çiftini token'a yazar (Adım 5): yeni 16 baytlık
   // CKA_ID, CKA_SENSITIVE=TRUE, istenen rol. Giriş yapılmış olmalıdır.
   Key import(const ImportedKey& key);
@@ -118,4 +121,9 @@ Bytes unhex(std::string_view);
 // curve order (FIPS 186-4 6.4). Some modules reject longer input instead of
 // truncating it themselves.
 Bytes ecdsa_input(const Bytes& hash, unsigned curve_bits);
+// Token takılı slotların listesi. İki C_GetSlotList çağrısı arasında token takılıp
+// çıkarılabilir: liste büyürse en fazla 5 kez baştan sorgulanır. Hiç slot yoksa
+// CKR_TOKEN_NOT_PRESENT; liste durulmazsa ya da modül tutarsız sayı bildirirse
+// CKR_GENERAL_ERROR fırlatılır. Yalnızca modülün gerçekten doldurduğu slotlar döner.
+std::vector<CK_SLOT_ID> present_slots(CK_FUNCTION_LIST_PTR functions);
 } // namespace pkcs11

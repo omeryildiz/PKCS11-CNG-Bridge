@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Added the portable C++17 build/test foundation.
 - Added typed RSA/ECDSA algorithm registry and capability filtering.
@@ -34,3 +34,22 @@
 - Key transport with a trusted AES KEK: KEKs can be opened by name, `NCryptExportKey` wraps
   transportable keys with `CKM_AES_KEY_WRAP_PAD` in the token, and `NCryptImportKey`
   unwraps them into a new, non-extractable pair after checking that the public key matches.
+- Thread safety in the Windows KSP: the handle lock only guards the handle tables, key and
+  provider objects stay alive for operations already in progress, the PIN dialog is opened
+  outside every lock, threads that need the PIN at the same time share one dialog, and the
+  slot list is read with a bounded retry. Added `bridge-concurrency-tests` and the
+  `test-gate-shim` module.
+- Clients no longer crash at process exit: the bridge does not call `C_Finalize` or
+  `C_CloseSession` during exit, because Windows may have detached the PKCS#11 module first.
+- Added `bridge-demo`, a windowed sample application that lists keys, generates keys and
+  signs files through CNG only.
+- CI checks out the SHA-256 repository with git, because `actions/checkout` cannot fetch it.
+- Rewrote README.md and README.tr.md around the current state of the project.
+- `NCryptOpenStorageProvider` accepts `NCRYPT_SILENT_FLAG`, and keys report
+  `NCRYPT_LENGTHS_PROPERTY`. AD CS needs both to list the provider and its key lengths.
+- Services without a visible desktop can get the PIN from an administrator: the bridge
+  waits on a local named pipe and the new `bridge-pin` tool sends the PIN.
+- The algorithm list also reports the signing key types the token can generate, not only
+  those of existing keys. AD CS did not offer ECDSA on a token without an ECDSA key.
+- Added `bridge-sign-benchmark`, which compares signing times through CNG, the PKCS#11
+  backend and direct PKCS#11 calls.

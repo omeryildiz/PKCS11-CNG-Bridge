@@ -2,6 +2,36 @@
 #include "pkcs11/module_loader.h"
 #include <iostream>
 #include <stdexcept>
+#include <vector>
+
+// Slot listesi testleri için sahte C_GetSlotList. Her çağrıda token takılı slot sayısı
+// senaryodaki bir sonraki değer olur (senaryo biterse son değer kalır); böylece iki sorgu
+// arasında token takılıp çıkarılması zamanlamaya bağlı olmadan tekrarlanabilir.
+namespace fake {
+std::vector<CK_ULONG> script;
+std::size_t calls = 0;
+bool lie = false;  // TRUE: doldururken kapasiteden büyük sayı bildirip CKR_OK döner
+CK_RV get_slot_list(CK_BBOOL, CK_SLOT_ID_PTR list, CK_ULONG_PTR count) {
+  const CK_ULONG present = script[calls < script.size() ? calls : script.size() - 1];
+  ++calls;
+  if (!list) { *count = present; return CKR_OK; }
+  if (lie) { *count += 5; return CKR_OK; }
+  if (*count < present) { *count = present; return CKR_BUFFER_TOO_SMALL; }
+  for (CK_ULONG i = 0; i < present; ++i) list[i] = 100 + i;
+  *count = present; return CKR_OK;
+}
+// Senaryoyu çalıştırır: başarılıysa slot sayısını, hata verirse -(CK_RV) döndürür.
+long run(std::vector<CK_ULONG> steps, bool liar = false) {
+  script = std::move(steps); calls = 0; lie = liar;
+  CK_FUNCTION_LIST functions{}; functions.C_GetSlotList = &get_slot_list;
+  try {
+    const auto slots = pkcs11::present_slots(&functions);
+    for (std::size_t i = 0; i < slots.size(); ++i) if (slots[i] != 100 + i) throw std::runtime_error("wrong slot id");
+    return static_cast<long>(slots.size());
+  } catch (const pkcs11::Error& e) { return -static_cast<long>(e.value); }
+}
+}  // namespace fake
+
 int main() {
   auto require = [](bool ok) { if (!ok) throw std::runtime_error("check failed"); };
   require(pkcs11::hex(pkcs11::unhex("00aBff")) == "00abff");
@@ -28,5 +58,15 @@ int main() {
   require(pkcs11::ecdsa_input(sha512, 521) == sha512);
   require(pkcs11::ecdsa_input(sha256, 256) == sha256);
   require(pkcs11::ecdsa_input(sha256, 384) == sha256);
-  std::cout << "backend utility and ECDSA truncation checks passed\n";
+  // Slot listesi: değişmeyen, büyüyen, küçülen, hiç durulmayan ve tutarsız listeler.
+  const long not_present = -static_cast<long>(CKR_TOKEN_NOT_PRESENT), general = -static_cast<long>(CKR_GENERAL_ERROR);
+  require(fake::run({2}) == 2 && fake::calls == 2);                   // değişmeyen liste
+  require(fake::run({0, 1}) == not_present && fake::calls == 1);      // token yok: boş liste dolaşılmaz
+  require(fake::run({1, 3, 3}) == 3 && fake::calls == 4);             // arada token takıldı: yeniden sorgu
+  require(fake::run({3, 1}) == 1 && fake::calls == 2);                // arada token çıkarıldı: liste kısalır
+  require(fake::run({2, 0}) == not_present && fake::calls == 2);      // son token da çıkarıldı
+  require(fake::run({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}) == general && fake::calls == 10);  // 5 denemede durulmadı
+  require(fake::run({5000}) == general && fake::calls == 1);          // 4096 sınırı: bellek ayrılmaz
+  require(fake::run({2}, true) == general && fake::calls == 2);       // kapasiteden büyük sayı reddedilir
+  std::cout << "backend utility, ECDSA truncation and slot list checks passed\n";
 }
